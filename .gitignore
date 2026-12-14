@@ -1,0 +1,6 @@
+/target
+*.pdb
+/dist
+glassdock.json
+.DS_Store
+Thumbs.db

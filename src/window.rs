@@ -1,0 +1,1464 @@
+use crate::backdrop::{capture_screen_rect, enable_exclude_from_capture};
+use crate::config::{
+    is_autostart_enabled, set_autostart_enabled, to_wide_null, AppConfig, GlassConfig, GlassTheme,
+    HotkeyConfig, HotkeyMode, TabConfig, TabKind, ViewMode,
+};
+use crate::dragdrop::{extract_dropped_files, start_file_drag_out};
+use crate::files::{
+    copy_file_to_clipboard, copy_into_folder, copy_text_to_clipboard, delete_to_recycle_bin,
+    filter_items, load_tab_items, open_item, pick_folder, rename_item, reveal_in_explorer,
+    FileItem,
+};
+use crate::hotkey::{HotkeyManager, HOTKEY_ID, WM_APP_TOGGLE_PANEL};
+use crate::icons::IconCache;
+use crate::renderer::{GlassRenderer, HitAction, SliderKind, UiFrameState, UiRect, SHADOW_MARGIN};
+use crate::tray::{
+    TrayIcon, MENU_AUTOSTART, MENU_EXIT, MENU_SETTINGS, MENU_TOGGLE, WM_APP_TRAY,
+};
+use std::path::PathBuf;
+use std::time::Instant;
+use windows::core::PCWSTR;
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
+use windows::Win32::Graphics::Gdi::{
+    GetMonitorInfoW, MonitorFromPoint, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+};
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::HiDpi::GetDpiForWindow;
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    GetKeyState, MOD_ALT, MOD_CONTROL, MOD_SHIFT, MOD_WIN, VK_BACK, VK_CONTROL, VK_DELETE,
+    VK_ESCAPE, VK_F2, VK_LWIN, VK_MENU, VK_RETURN, VK_RWIN, VK_SHIFT,
+};
+use windows::Win32::UI::Shell::{DragAcceptFiles, HDROP};
+use windows::Win32::UI::WindowsAndMessaging::{
+    AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
+    GetCursorPos, KillTimer, PostQuitMessage, RegisterClassExW, RegisterWindowMessageW,
+    SetForegroundWindow, SetTimer, SetWindowPos, ShowWindow, TrackPopupMenu, CS_DBLCLKS,
+    HWND_TOPMOST, MF_SEPARATOR, MF_STRING, SWP_NOACTIVATE, SWP_SHOWWINDOW, SW_HIDE,
+    SW_SHOWNA, TPM_LEFTALIGN, TPM_RETURNCMD, TPM_RIGHTBUTTON, TPM_TOPALIGN, WA_INACTIVE,
+    WM_ACTIVATE, WM_CHAR, WM_COMMAND, WM_DESTROY, WM_DPICHANGED, WM_DROPFILES, WM_ERASEBKGND,
+    WM_HOTKEY, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEWHEEL,
+    WM_MOUSEMOVE, WM_RBUTTONUP, WM_TIMER, WNDCLASSEXW, WS_EX_NOREDIRECTIONBITMAP,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+};
+
+const TIMER_ANIM: usize = 1;
+const TIMER_HOTKEY_HEAL: usize = 2;
+const TIMER_BACKDROP_REFRESH: usize = 3;
+const TIMER_TOAST: usize = 4;
+
+const CTX_OPEN: u32 = 3001;
+const CTX_REVEAL: u32 = 3002;
+const CTX_COPY_FILE: u32 = 3003;
+const CTX_COPY_PATH: u32 = 3004;
+const CTX_RENAME: u32 = 3005;
+const CTX_DELETE: u32 = 3006;
+
+const CTX_ADD_FOLDER_TAB: u32 = 3101;
+const CTX_ADD_VIRTUAL_TAB: u32 = 3102;
+const CTX_DEL_TAB: u32 = 3103;
+const CTX_OPEN_TAB_FOLDER: u32 = 3104;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DrawerVis {
+    Hidden,
+    SlidingIn,
+    Visible,
+    SlidingOut,
+}
+
+pub struct AppState {
+    hwnd: HWND,
+    config: AppConfig,
+    hotkey: HotkeyManager,
+    _tray: TrayIcon,
+    renderer: GlassRenderer,
+    icon_cache: IconCache,
+
+    vis: DrawerVis,
+    anim_start: Instant,
+    anim_from_x: i32,
+    anim_to_x: i32,
+    dock_x: i32,
+    dock_y: i32,
+    win_w: i32,
+    win_h: i32,
+    screen_right: i32,
+    dpi_scale: f32,
+
+    items: Vec<FileItem>,
+    subpath_stack: Vec<PathBuf>,
+    search_query: String,
+    search_focused: bool,
+    scroll_offset: f32,
+    selected_index: Option<usize>,
+    hovered_index: Option<usize>,
+    hovered_tab: Option<usize>,
+    hovered_header_btn: Option<usize>,
+
+    settings_open: bool,
+    recording_hotkey: bool,
+    renaming_index: Option<usize>,
+    rename_buffer: String,
+    status_toast: Option<String>,
+
+    mouse_dip: (f32, f32),
+    active_slider: Option<(SliderKind, UiRect)>,
+    drag_candidate: Option<(usize, f32, f32)>,
+    is_dragging: bool,
+    in_modal_dialog: bool,
+
+    msg_show_existing: u32,
+}
+
+pub fn run_app() -> windows::core::Result<()> {
+    unsafe {
+        let hinst = GetModuleHandleW(None)?;
+        let class_name = to_wide_null("GlassDockDrawerClass");
+        let show_msg_name = to_wide_null("GlassDock_ShowExistingInstance");
+        let msg_show_existing = RegisterWindowMessageW(PCWSTR(show_msg_name.as_ptr()));
+
+        let wc = WNDCLASSEXW {
+            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+            style: CS_DBLCLKS,
+            lpfnWndProc: Some(wnd_proc),
+            hInstance: hinst.into(),
+            lpszClassName: PCWSTR(class_name.as_ptr()),
+            ..Default::default()
+        };
+        RegisterClassExW(&wc);
+
+        let title = to_wide_null("GlassDock");
+        let hwnd = CreateWindowExW(
+            WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOREDIRECTIONBITMAP,
+            PCWSTR(class_name.as_ptr()),
+            PCWSTR(title.as_ptr()),
+            WS_POPUP,
+            -2000,
+            0,
+            420,
+            700,
+            None,
+            None,
+            hinst,
+            None,
+        )?;
+
+        let _ = enable_exclude_from_capture(hwnd);
+        DragAcceptFiles(hwnd, true);
+
+        let config = AppConfig::load();
+        let mut hotkey = HotkeyManager::new(hwnd);
+        let _ = hotkey.apply(&config.hotkey);
+
+        let tray = TrayIcon::new(hwnd);
+        let renderer = GlassRenderer::new(hwnd)?;
+
+        let mut state = Box::new(AppState {
+            hwnd,
+            config,
+            hotkey,
+            _tray: tray,
+            renderer,
+            icon_cache: IconCache::new(),
+            vis: DrawerVis::Hidden,
+            anim_start: Instant::now(),
+            anim_from_x: 0,
+            anim_to_x: 0,
+            dock_x: 0,
+            dock_y: 0,
+            win_w: 420,
+            win_h: 700,
+            screen_right: 1920,
+            dpi_scale: 1.0,
+            items: Vec::new(),
+            subpath_stack: Vec::new(),
+            search_query: String::new(),
+            search_focused: false,
+            scroll_offset: 0.0,
+            selected_index: None,
+            hovered_index: None,
+            hovered_tab: None,
+            hovered_header_btn: None,
+            settings_open: false,
+            recording_hotkey: false,
+            renaming_index: None,
+            rename_buffer: String::new(),
+            status_toast: None,
+            mouse_dip: (0.0, 0.0),
+            active_slider: None,
+            drag_candidate: None,
+            is_dragging: false,
+            in_modal_dialog: false,
+            msg_show_existing,
+        });
+
+        state.reload_items();
+
+        let state_ptr = Box::into_raw(state);
+        windows::Win32::UI::WindowsAndMessaging::SetWindowLongPtrW(
+            hwnd,
+            windows::Win32::UI::WindowsAndMessaging::GWLP_USERDATA,
+            state_ptr as isize,
+        );
+
+        // Hotkey self-healing watchdog every 5s
+        let _ = SetTimer(hwnd, TIMER_HOTKEY_HEAL, 5000, None);
+
+        let mut msg = windows::Win32::UI::WindowsAndMessaging::MSG::default();
+        while windows::Win32::UI::WindowsAndMessaging::GetMessageW(&mut msg, None, 0, 0).into() {
+            let _ = windows::Win32::UI::WindowsAndMessaging::TranslateMessage(&msg);
+            windows::Win32::UI::WindowsAndMessaging::DispatchMessageW(&msg);
+        }
+
+        // Clean up boxed state
+        let _ = Box::from_raw(state_ptr);
+        Ok(())
+    }
+}
+
+impl AppState {
+    fn compute_dock_geometry(&mut self) {
+        unsafe {
+            let mut pt = POINT::default();
+            let _ = GetCursorPos(&mut pt);
+            let hmon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
+            let mut mi = MONITORINFO {
+                cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+                ..Default::default()
+            };
+            let _ = GetMonitorInfoW(hmon, &mut mi);
+            let work = mi.rcWork;
+
+            let dpi = GetDpiForWindow(self.hwnd);
+            self.dpi_scale = if dpi == 0 { 1.0 } else { dpi as f32 / 96.0 };
+
+            let card_w_px = (self.config.glass.panel_width * self.dpi_scale).round() as i32;
+            let margin_px = (SHADOW_MARGIN * self.dpi_scale).round() as i32;
+            let edge_gap_px = (14.0 * self.dpi_scale).round() as i32;
+
+            self.win_w = card_w_px + margin_px * 2;
+            self.win_h = (work.bottom - work.top - edge_gap_px * 2 + margin_px * 2).max(320);
+            self.screen_right = work.right;
+            self.dock_x = work.right - edge_gap_px - card_w_px - margin_px;
+            self.dock_y = work.top + edge_gap_px - margin_px;
+        }
+    }
+
+    fn reload_items(&mut self) {
+        if let Some(tab) = self.config.tabs.get(self.config.active_tab_index) {
+            let sub = self.subpath_stack.last().map(|p| p.as_path());
+            self.items = load_tab_items(tab, sub);
+        } else {
+            self.items.clear();
+        }
+        self.selected_index = None;
+        self.hovered_index = None;
+        self.scroll_offset = 0.0;
+    }
+
+    fn capture_backdrop(&mut self) {
+        if let Some(cap) = capture_screen_rect(self.dock_x, self.dock_y, self.win_w, self.win_h) {
+            let _ = self.renderer.set_backdrop(&cap);
+        }
+    }
+
+    fn show_drawer(&mut self, open_settings: bool) {
+        self.settings_open = open_settings;
+        self.recording_hotkey = false;
+        self.renaming_index = None;
+
+        if self.vis == DrawerVis::Visible || self.vis == DrawerVis::SlidingIn {
+            unsafe {
+                let _ = SetForegroundWindow(self.hwnd);
+            }
+            self.render_now(0.0);
+            return;
+        }
+
+        self.compute_dock_geometry();
+        self.reload_items();
+        self.capture_backdrop();
+
+        self.anim_from_x = self.screen_right + 16;
+        self.anim_to_x = self.dock_x;
+        self.anim_start = Instant::now();
+        self.vis = DrawerVis::SlidingIn;
+
+        unsafe {
+            let _ = SetWindowPos(
+                self.hwnd,
+                HWND_TOPMOST,
+                self.anim_from_x,
+                self.dock_y,
+                self.win_w,
+                self.win_h,
+                SWP_SHOWWINDOW,
+            );
+            let _ = ShowWindow(self.hwnd, SW_SHOWNA);
+            let _ = SetForegroundWindow(self.hwnd);
+            let _ = SetTimer(self.hwnd, TIMER_ANIM, 8, None);
+            let _ = SetTimer(self.hwnd, TIMER_BACKDROP_REFRESH, 1200, None);
+        }
+
+        self.render_now((self.anim_from_x - self.dock_x) as f32);
+    }
+
+    fn hide_drawer(&mut self) {
+        if self.vis == DrawerVis::Hidden || self.vis == DrawerVis::SlidingOut {
+            return;
+        }
+        self.recording_hotkey = false;
+        self.renaming_index = None;
+        self.search_focused = false;
+        self.active_slider = None;
+
+        self.anim_from_x = self.dock_x;
+        self.anim_to_x = self.screen_right + 16;
+        self.anim_start = Instant::now();
+        self.vis = DrawerVis::SlidingOut;
+
+        unsafe {
+            let _ = KillTimer(self.hwnd, TIMER_BACKDROP_REFRESH);
+            let _ = SetTimer(self.hwnd, TIMER_ANIM, 8, None);
+        }
+    }
+
+    fn toggle_drawer(&mut self) {
+        match self.vis {
+            DrawerVis::Hidden | DrawerVis::SlidingOut => self.show_drawer(false),
+            DrawerVis::Visible | DrawerVis::SlidingIn => self.hide_drawer(),
+        }
+    }
+
+    fn finish_hide(&mut self) {
+        self.vis = DrawerVis::Hidden;
+        unsafe {
+            let _ = KillTimer(self.hwnd, TIMER_ANIM);
+            let _ = KillTimer(self.hwnd, TIMER_BACKDROP_REFRESH);
+            let _ = ShowWindow(self.hwnd, SW_HIDE);
+        }
+        self.renderer.suspend_gpu(&mut self.icon_cache);
+    }
+
+    fn tick_animation(&mut self) {
+        let elapsed = self.anim_start.elapsed().as_secs_f32();
+        match self.vis {
+            DrawerVis::SlidingIn => {
+                let dur = 0.22;
+                let t = (elapsed / dur).clamp(0.0, 1.0);
+                let ease = 1.0 - (1.0 - t).powi(3);
+                let cur_x = self.anim_from_x as f32
+                    + (self.anim_to_x - self.anim_from_x) as f32 * ease;
+                let xi = cur_x.round() as i32;
+                unsafe {
+                    let _ = SetWindowPos(
+                        self.hwnd,
+                        HWND_TOPMOST,
+                        xi,
+                        self.dock_y,
+                        self.win_w,
+                        self.win_h,
+                        SWP_NOACTIVATE,
+                    );
+                }
+                self.render_now((xi - self.dock_x) as f32);
+                if t >= 1.0 {
+                    self.vis = DrawerVis::Visible;
+                    unsafe {
+                        let _ = KillTimer(self.hwnd, TIMER_ANIM);
+                    }
+                    self.render_now(0.0);
+                }
+            }
+            DrawerVis::SlidingOut => {
+                let dur = 0.17;
+                let t = (elapsed / dur).clamp(0.0, 1.0);
+                let ease = t.powi(2);
+                let cur_x = self.anim_from_x as f32
+                    + (self.anim_to_x - self.anim_from_x) as f32 * ease;
+                let xi = cur_x.round() as i32;
+                unsafe {
+                    let _ = SetWindowPos(
+                        self.hwnd,
+                        HWND_TOPMOST,
+                        xi,
+                        self.dock_y,
+                        self.win_w,
+                        self.win_h,
+                        SWP_NOACTIVATE,
+                    );
+                }
+                self.render_now((xi - self.dock_x) as f32);
+                if t >= 1.0 {
+                    self.finish_hide();
+                }
+            }
+            _ => unsafe {
+                let _ = KillTimer(self.hwnd, TIMER_ANIM);
+            },
+        }
+    }
+
+    fn render_now(&mut self, slide_offset_px: f32) {
+        if self.vis == DrawerVis::Hidden {
+            return;
+        }
+        let filtered = filter_items(&self.items, &self.search_query);
+        let subpath_label = self
+            .subpath_stack
+            .last()
+            .and_then(|p| p.file_name())
+            .map(|n| n.to_string_lossy().into_owned());
+        let state = UiFrameState {
+            config: &self.config,
+            items: &filtered,
+            total_items_in_tab: self.items.len(),
+            settings_open: self.settings_open,
+            subpath_label: subpath_label.as_deref(),
+            search_query: &self.search_query,
+            search_focused: self.search_focused,
+            scroll_offset: self.scroll_offset,
+            max_scroll: self.renderer.last_max_scroll,
+            selected_index: self.selected_index,
+            hovered_index: self.hovered_index,
+            hovered_tab: self.hovered_tab,
+            hovered_header_btn: self.hovered_header_btn,
+            renaming_index: self.renaming_index,
+            rename_buffer: &self.rename_buffer,
+            recording_hotkey: self.recording_hotkey,
+            hotkey_error: self.hotkey.last_error(),
+            status_toast: self.status_toast.as_deref(),
+            mouse_dip: self.mouse_dip,
+            slide_offset_px,
+        };
+        let _ = self.renderer.render(
+            self.win_w as u32,
+            self.win_h as u32,
+            self.dpi_scale,
+            &state,
+            &mut self.icon_cache,
+        );
+        self.scroll_offset = self.scroll_offset.clamp(0.0, self.renderer.last_max_scroll);
+    }
+
+    fn set_toast(&mut self, msg: impl Into<String>) {
+        self.status_toast = Some(msg.into());
+        unsafe {
+            let _ = SetTimer(self.hwnd, TIMER_TOAST, 2200, None);
+        }
+    }
+
+    fn hit_test(&self, x_dip: f32, y_dip: f32) -> Option<HitAction> {
+        for hb in &self.renderer.hit_boxes {
+            if hb.rect.contains(x_dip, y_dip) {
+                return Some(hb.action.clone());
+            }
+        }
+        None
+    }
+
+    fn apply_slider_value(&mut self, kind: SliderKind, rect: UiRect, x_dip: f32) {
+        let t = ((x_dip - rect.x) / rect.w.max(1.0)).clamp(0.0, 1.0);
+        let mut width_changed = false;
+        match kind {
+            SliderKind::Blur => self.config.glass.blur_px = (t * 40.0).round(),
+            SliderKind::Refraction => self.config.glass.refraction = (t * 100.0).round() / 100.0,
+            SliderKind::Aberration => {
+                self.config.glass.chromatic_aberration = (t * 100.0).round() / 100.0
+            }
+            SliderKind::Radius => self.config.glass.corner_radius = (8.0 + t * 28.0).round(),
+            SliderKind::Width => {
+                let new_w = (300.0 + t * 260.0).round();
+                if (new_w - self.config.glass.panel_width).abs() >= 1.0 {
+                    self.config.glass.panel_width = new_w;
+                    width_changed = true;
+                }
+            }
+        }
+        self.config.glass.clamp();
+        if width_changed {
+            self.compute_dock_geometry();
+            unsafe {
+                let _ = SetWindowPos(
+                    self.hwnd,
+                    HWND_TOPMOST,
+                    self.dock_x,
+                    self.dock_y,
+                    self.win_w,
+                    self.win_h,
+                    SWP_NOACTIVATE,
+                );
+            }
+            self.capture_backdrop();
+        }
+        self.render_now(0.0);
+    }
+
+    fn handle_mouse_move(&mut self, x_px: i32, y_px: i32, wparam: WPARAM) {
+        let x_dip = x_px as f32 / self.dpi_scale;
+        let y_dip = y_px as f32 / self.dpi_scale;
+        self.mouse_dip = (x_dip, y_dip);
+
+        if let Some((kind, rect)) = self.active_slider {
+            self.apply_slider_value(kind, rect, x_dip);
+            return;
+        }
+
+        // Check OLE drag-out threshold (MK_LBUTTON = 1)
+        if (wparam.0 & 1) != 0 {
+            if let Some((idx, sx, sy)) = self.drag_candidate {
+                if (x_dip - sx).hypot(y_dip - sy) > 6.0 {
+                    self.drag_candidate = None;
+                    let filtered = filter_items(&self.items, &self.search_query);
+                    if let Some(item) = filtered.get(idx) {
+                        if item.exists {
+                            let path = item.path.clone();
+                            self.is_dragging = true;
+                            start_file_drag_out(self.hwnd, &path);
+                            self.is_dragging = false;
+                            if !self.config.pinned && !self.is_foreground() {
+                                self.hide_drawer();
+                                return;
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            self.drag_candidate = None;
+        }
+
+        // Hover state updates
+        let hit = self.hit_test(x_dip, y_dip);
+        self.hovered_index = match hit {
+            Some(HitAction::FileItem(i)) => Some(i),
+            _ => None,
+        };
+        self.hovered_tab = match hit {
+            Some(HitAction::SelectTab(i)) => Some(i),
+            _ => None,
+        };
+        self.hovered_header_btn = match hit {
+            Some(HitAction::TogglePin) => Some(0),
+            Some(HitAction::ToggleViewMode) => Some(1),
+            Some(HitAction::ToggleSettings) => Some(2),
+            _ => None,
+        };
+
+        if self.vis == DrawerVis::Visible {
+            self.render_now(0.0);
+        }
+    }
+
+    fn is_foreground(&self) -> bool {
+        unsafe { windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow() == self.hwnd }
+    }
+
+    fn handle_lbutton_down(&mut self, x_px: i32, y_px: i32) {
+        let x_dip = x_px as f32 / self.dpi_scale;
+        let y_dip = y_px as f32 / self.dpi_scale;
+        self.mouse_dip = (x_dip, y_dip);
+
+        let Some(action) = self.hit_test(x_dip, y_dip) else {
+            self.search_focused = false;
+            self.renaming_index = None;
+            self.render_now(0.0);
+            return;
+        };
+
+        if !matches!(action, HitAction::FocusSearch | HitAction::ClearSearch) {
+            self.search_focused = false;
+        }
+
+        match action {
+            HitAction::HeaderBack => {
+                if self.settings_open {
+                    self.settings_open = false;
+                    self.recording_hotkey = false;
+                } else if self.subpath_stack.pop().is_some() {
+                    self.reload_items();
+                }
+            }
+            HitAction::TogglePin => {
+                self.config.pinned = !self.config.pinned;
+                let _ = self.config.save();
+                self.set_toast(if self.config.pinned {
+                    "已钉住面板（不会自动收起）"
+                } else {
+                    "已取消钉住"
+                });
+            }
+            HitAction::ToggleViewMode => {
+                self.config.view_mode = match self.config.view_mode {
+                    ViewMode::Grid => ViewMode::List,
+                    ViewMode::List => ViewMode::Grid,
+                };
+                let _ = self.config.save();
+            }
+            HitAction::ToggleSettings => {
+                self.settings_open = !self.settings_open;
+                self.recording_hotkey = false;
+                self.renaming_index = None;
+            }
+            HitAction::SelectTab(i) => {
+                if i < self.config.tabs.len() {
+                    self.config.active_tab_index = i;
+                    self.subpath_stack.clear();
+                    self.search_query.clear();
+                    self.renaming_index = None;
+                    let _ = self.config.save();
+                    self.reload_items();
+                }
+            }
+            HitAction::AddTabMenu => {
+                self.show_add_tab_menu();
+            }
+            HitAction::FocusSearch => {
+                self.search_focused = true;
+                self.renaming_index = None;
+            }
+            HitAction::ClearSearch => {
+                self.search_query.clear();
+                self.search_focused = true;
+                self.scroll_offset = 0.0;
+            }
+            HitAction::FileItem(idx) => {
+                self.selected_index = Some(idx);
+                if self.renaming_index != Some(idx) {
+                    self.renaming_index = None;
+                    self.drag_candidate = Some((idx, x_dip, y_dip));
+                }
+            }
+            HitAction::FileAreaBackground => {
+                self.selected_index = None;
+                self.renaming_index = None;
+            }
+            HitAction::PresetHotkeyAltSpace => {
+                let hk = HotkeyConfig::default();
+                self.apply_new_hotkey(hk);
+            }
+            HitAction::PresetHotkeyF7 => {
+                let hk = HotkeyConfig {
+                    mode: HotkeyMode::Combo,
+                    modifiers: 0,
+                    vk: 0x76,
+                };
+                self.apply_new_hotkey(hk);
+            }
+            HitAction::PresetHotkeyDoubleCtrl => {
+                let hk = HotkeyConfig {
+                    mode: HotkeyMode::DoubleCtrl,
+                    modifiers: 0,
+                    vk: 0,
+                };
+                self.apply_new_hotkey(hk);
+            }
+            HitAction::RecordCustomHotkey => {
+                self.recording_hotkey = !self.recording_hotkey;
+            }
+            HitAction::SetTheme(theme) => {
+                self.config.glass.theme = theme;
+                let _ = self.config.save();
+            }
+            HitAction::SliderBlur(r) => {
+                self.active_slider = Some((SliderKind::Blur, r));
+                self.apply_slider_value(SliderKind::Blur, r, x_dip);
+            }
+            HitAction::SliderRefraction(r) => {
+                self.active_slider = Some((SliderKind::Refraction, r));
+                self.apply_slider_value(SliderKind::Refraction, r, x_dip);
+            }
+            HitAction::SliderAberration(r) => {
+                self.active_slider = Some((SliderKind::Aberration, r));
+                self.apply_slider_value(SliderKind::Aberration, r, x_dip);
+            }
+            HitAction::SliderRadius(r) => {
+                self.active_slider = Some((SliderKind::Radius, r));
+                self.apply_slider_value(SliderKind::Radius, r, x_dip);
+            }
+            HitAction::SliderWidth(r) => {
+                self.active_slider = Some((SliderKind::Width, r));
+                self.apply_slider_value(SliderKind::Width, r, x_dip);
+            }
+            HitAction::ToggleAutostart => {
+                let next = !is_autostart_enabled();
+                if let Err(e) = set_autostart_enabled(next) {
+                    self.set_toast(e);
+                } else {
+                    self.set_toast(if next {
+                        "已开启开机自启动"
+                    } else {
+                        "已关闭开机自启动"
+                    });
+                }
+            }
+            HitAction::AddFolderTab => {
+                self.add_real_folder_tab();
+            }
+            HitAction::AddVirtualTab => {
+                self.add_virtual_tab();
+            }
+            HitAction::ResetGlassDefaults => {
+                self.config.glass = GlassConfig::default();
+                let _ = self.config.save();
+                self.compute_dock_geometry();
+                unsafe {
+                    let _ = SetWindowPos(
+                        self.hwnd,
+                        HWND_TOPMOST,
+                        self.dock_x,
+                        self.dock_y,
+                        self.win_w,
+                        self.win_h,
+                        SWP_NOACTIVATE,
+                    );
+                }
+                self.capture_backdrop();
+                self.set_toast("已恢复默认液态玻璃参数");
+            }
+        }
+
+        self.render_now(0.0);
+    }
+
+    fn handle_lbutton_up(&mut self) {
+        self.drag_candidate = None;
+        if self.active_slider.take().is_some() {
+            let _ = self.config.save();
+        }
+    }
+
+    fn handle_lbutton_dblclk(&mut self, x_px: i32, y_px: i32) {
+        let x_dip = x_px as f32 / self.dpi_scale;
+        let y_dip = y_px as f32 / self.dpi_scale;
+        if let Some(HitAction::FileItem(idx)) = self.hit_test(x_dip, y_dip) {
+            self.activate_item(idx);
+        }
+    }
+
+    fn activate_item(&mut self, filtered_idx: usize) {
+        let filtered = filter_items(&self.items, &self.search_query);
+        let Some(item) = filtered.get(filtered_idx).cloned() else {
+            return;
+        };
+        if !item.exists {
+            self.set_toast("文件不存在或已被移动");
+            self.render_now(0.0);
+            return;
+        }
+        let is_real_tab = matches!(
+            self.config.tabs.get(self.config.active_tab_index).map(|t| &t.kind),
+            Some(TabKind::RealFolder { .. })
+        );
+        if item.is_dir && is_real_tab {
+            self.subpath_stack.push(item.path.clone());
+            self.search_query.clear();
+            self.reload_items();
+            self.render_now(0.0);
+        } else {
+            open_item(self.hwnd, &item.path);
+            if !self.config.pinned {
+                self.hide_drawer();
+            }
+        }
+    }
+
+    fn handle_rbutton_up(&mut self, x_px: i32, y_px: i32) {
+        let x_dip = x_px as f32 / self.dpi_scale;
+        let y_dip = y_px as f32 / self.dpi_scale;
+        match self.hit_test(x_dip, y_dip) {
+            Some(HitAction::FileItem(idx)) => {
+                self.selected_index = Some(idx);
+                self.render_now(0.0);
+                self.show_item_context_menu(idx);
+            }
+            Some(HitAction::SelectTab(tab_idx)) => {
+                self.show_tab_context_menu(tab_idx);
+            }
+            _ => {}
+        }
+    }
+
+    fn show_item_context_menu(&mut self, filtered_idx: usize) {
+        let filtered = filter_items(&self.items, &self.search_query);
+        let Some(item) = filtered.get(filtered_idx) else {
+            return;
+        };
+        let item_path = item.path.clone();
+        let item_name = item.name.clone();
+        let item_exists = item.exists;
+        let is_virtual = matches!(
+            self.config.tabs.get(self.config.active_tab_index).map(|t| &t.kind),
+            Some(TabKind::Virtual { .. })
+        );
+
+        unsafe {
+            let Ok(hmenu) = CreatePopupMenu() else {
+                return;
+            };
+            let _ = AppendMenuW(hmenu, MF_STRING, CTX_OPEN as usize, PCWSTR(to_wide_null("打开").as_ptr()));
+            let _ = AppendMenuW(
+                hmenu,
+                MF_STRING,
+                CTX_REVEAL as usize,
+                PCWSTR(to_wide_null("在资源管理器中显示").as_ptr()),
+            );
+            let _ = AppendMenuW(
+                hmenu,
+                MF_STRING,
+                CTX_COPY_FILE as usize,
+                PCWSTR(to_wide_null("复制文件").as_ptr()),
+            );
+            let _ = AppendMenuW(
+                hmenu,
+                MF_STRING,
+                CTX_COPY_PATH as usize,
+                PCWSTR(to_wide_null("复制完整路径").as_ptr()),
+            );
+            let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, PCWSTR::null());
+            if !is_virtual {
+                let _ = AppendMenuW(
+                    hmenu,
+                    MF_STRING,
+                    CTX_RENAME as usize,
+                    PCWSTR(to_wide_null("重命名 (F2)").as_ptr()),
+                );
+            }
+            let del_label = if is_virtual { "从收藏移除" } else { "删除到回收站" };
+            let _ = AppendMenuW(
+                hmenu,
+                MF_STRING,
+                CTX_DELETE as usize,
+                PCWSTR(to_wide_null(del_label).as_ptr()),
+            );
+
+            let mut pt = POINT::default();
+            let _ = GetCursorPos(&mut pt);
+            self.in_modal_dialog = true;
+            let cmd = TrackPopupMenu(
+                hmenu,
+                TPM_LEFTALIGN | TPM_TOPALIGN | TPM_RIGHTBUTTON | TPM_RETURNCMD,
+                pt.x,
+                pt.y,
+                0,
+                self.hwnd,
+                None,
+            );
+            self.in_modal_dialog = false;
+            let _ = DestroyMenu(hmenu);
+
+            match cmd.0 as u32 {
+                CTX_OPEN => {
+                    if item_exists {
+                        open_item(self.hwnd, &item_path);
+                    }
+                }
+                CTX_REVEAL => {
+                    reveal_in_explorer(self.hwnd, &item_path);
+                }
+                CTX_COPY_FILE => {
+                    if copy_file_to_clipboard(self.hwnd, &item_path) {
+                        self.set_toast("已复制文件到剪贴板");
+                    }
+                }
+                CTX_COPY_PATH => {
+                    if copy_text_to_clipboard(self.hwnd, &item_path.to_string_lossy()) {
+                        self.set_toast("已复制路径");
+                    }
+                }
+                CTX_RENAME => {
+                    self.renaming_index = Some(filtered_idx);
+                    self.rename_buffer = item_name;
+                }
+                CTX_DELETE => {
+                    self.delete_selected_item(filtered_idx);
+                }
+                _ => {}
+            }
+            self.render_now(0.0);
+        }
+    }
+
+    fn delete_selected_item(&mut self, filtered_idx: usize) {
+        let filtered = filter_items(&self.items, &self.search_query);
+        let Some(item) = filtered.get(filtered_idx) else {
+            return;
+        };
+        let path = item.path.clone();
+        let tab_idx = self.config.active_tab_index;
+        if let Some(tab) = self.config.tabs.get_mut(tab_idx) {
+            match &mut tab.kind {
+                TabKind::Virtual { items } => {
+                    let s = path.to_string_lossy().to_string();
+                    items.retain(|p| p != &s);
+                    let _ = self.config.save();
+                    self.reload_items();
+                    self.set_toast("已从收藏移除");
+                }
+                TabKind::RealFolder { .. } => {
+                    self.in_modal_dialog = true;
+                    let ok = delete_to_recycle_bin(self.hwnd, &path);
+                    self.in_modal_dialog = false;
+                    if ok {
+                        self.reload_items();
+                        self.set_toast("已移至回收站");
+                    }
+                }
+            }
+        }
+    }
+
+    fn show_add_tab_menu(&mut self) {
+        unsafe {
+            let Ok(hmenu) = CreatePopupMenu() else {
+                return;
+            };
+            let _ = AppendMenuW(
+                hmenu,
+                MF_STRING,
+                CTX_ADD_FOLDER_TAB as usize,
+                PCWSTR(to_wide_null("添加本地文件夹标签...").as_ptr()),
+            );
+            let _ = AppendMenuW(
+                hmenu,
+                MF_STRING,
+                CTX_ADD_VIRTUAL_TAB as usize,
+                PCWSTR(to_wide_null("新建虚拟收藏标签").as_ptr()),
+            );
+            let mut pt = POINT::default();
+            let _ = GetCursorPos(&mut pt);
+            self.in_modal_dialog = true;
+            let cmd = TrackPopupMenu(
+                hmenu,
+                TPM_LEFTALIGN | TPM_TOPALIGN | TPM_RIGHTBUTTON | TPM_RETURNCMD,
+                pt.x,
+                pt.y,
+                0,
+                self.hwnd,
+                None,
+            );
+            self.in_modal_dialog = false;
+            let _ = DestroyMenu(hmenu);
+
+            match cmd.0 as u32 {
+                CTX_ADD_FOLDER_TAB => self.add_real_folder_tab(),
+                CTX_ADD_VIRTUAL_TAB => self.add_virtual_tab(),
+                _ => {}
+            }
+        }
+    }
+
+    fn show_tab_context_menu(&mut self, tab_idx: usize) {
+        let is_real = matches!(
+            self.config.tabs.get(tab_idx).map(|t| &t.kind),
+            Some(TabKind::RealFolder { .. })
+        );
+        unsafe {
+            let Ok(hmenu) = CreatePopupMenu() else {
+                return;
+            };
+            if is_real {
+                let _ = AppendMenuW(
+                    hmenu,
+                    MF_STRING,
+                    CTX_OPEN_TAB_FOLDER as usize,
+                    PCWSTR(to_wide_null("在资源管理器中打开目录").as_ptr()),
+                );
+            }
+            if self.config.tabs.len() > 1 {
+                let _ = AppendMenuW(
+                    hmenu,
+                    MF_STRING,
+                    CTX_DEL_TAB as usize,
+                    PCWSTR(to_wide_null("删除此标签").as_ptr()),
+                );
+            }
+            let mut pt = POINT::default();
+            let _ = GetCursorPos(&mut pt);
+            self.in_modal_dialog = true;
+            let cmd = TrackPopupMenu(
+                hmenu,
+                TPM_LEFTALIGN | TPM_TOPALIGN | TPM_RIGHTBUTTON | TPM_RETURNCMD,
+                pt.x,
+                pt.y,
+                0,
+                self.hwnd,
+                None,
+            );
+            self.in_modal_dialog = false;
+            let _ = DestroyMenu(hmenu);
+
+            match cmd.0 as u32 {
+                CTX_OPEN_TAB_FOLDER => {
+                    if let Some(TabConfig {
+                        kind: TabKind::RealFolder { path },
+                        ..
+                    }) = self.config.tabs.get(tab_idx)
+                    {
+                        open_item(self.hwnd, std::path::Path::new(path));
+                    }
+                }
+                CTX_DEL_TAB => {
+                    if self.config.tabs.len() > 1 && tab_idx < self.config.tabs.len() {
+                        self.config.tabs.remove(tab_idx);
+                        if self.config.active_tab_index >= self.config.tabs.len() {
+                            self.config.active_tab_index = self.config.tabs.len() - 1;
+                        }
+                        self.subpath_stack.clear();
+                        let _ = self.config.save();
+                        self.reload_items();
+                        self.render_now(0.0);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn add_real_folder_tab(&mut self) {
+        self.in_modal_dialog = true;
+        let picked = pick_folder(self.hwnd);
+        self.in_modal_dialog = false;
+        if let Some(dir) = picked {
+            let name = dir
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| dir.to_string_lossy().into_owned());
+            self.config.tabs.push(TabConfig {
+                id: format!("folder_{}", self.config.tabs.len() + 1),
+                name,
+                kind: TabKind::RealFolder {
+                    path: dir.to_string_lossy().into_owned(),
+                },
+            });
+            self.config.active_tab_index = self.config.tabs.len() - 1;
+            self.subpath_stack.clear();
+            self.settings_open = false;
+            let _ = self.config.save();
+            self.reload_items();
+            self.set_toast("已添加文件夹标签");
+        }
+    }
+
+    fn add_virtual_tab(&mut self) {
+        let idx = self
+            .config
+            .tabs
+            .iter()
+            .filter(|t| matches!(t.kind, TabKind::Virtual { .. }))
+            .count()
+            + 1;
+        self.config.tabs.push(TabConfig {
+            id: format!("virtual_{idx}"),
+            name: format!("收藏 {idx}"),
+            kind: TabKind::Virtual { items: Vec::new() },
+        });
+        self.config.active_tab_index = self.config.tabs.len() - 1;
+        self.subpath_stack.clear();
+        self.settings_open = false;
+        let _ = self.config.save();
+        self.reload_items();
+        self.set_toast("已新建虚拟收藏标签");
+    }
+
+    fn apply_new_hotkey(&mut self, hk: HotkeyConfig) {
+        self.recording_hotkey = false;
+        if self.hotkey.apply(&hk).is_ok() {
+            self.config.hotkey = hk;
+            let _ = self.config.save();
+            self.set_toast("快捷键已更新");
+        }
+    }
+
+    fn handle_drop_files(&mut self, hdrop: HDROP) {
+        let dropped = extract_dropped_files(hdrop);
+        if dropped.is_empty() {
+            return;
+        }
+        let tab_idx = self.config.active_tab_index;
+        let subpath = self.subpath_stack.last().cloned();
+
+        if let Some(tab) = self.config.tabs.get_mut(tab_idx) {
+            match &mut tab.kind {
+                TabKind::Virtual { items } => {
+                    let mut added = 0usize;
+                    for p in dropped {
+                        let s = p.to_string_lossy().to_string();
+                        if !items.iter().any(|e| e.eq_ignore_ascii_case(&s)) {
+                            items.push(s);
+                            added += 1;
+                        }
+                    }
+                    let _ = self.config.save();
+                    self.set_toast(format!("已收藏 {added} 项"));
+                }
+                TabKind::RealFolder { path } => {
+                    let dest = subpath.unwrap_or_else(|| PathBuf::from(path.as_str()));
+                    let mut copied = 0usize;
+                    for src in dropped {
+                        if copy_into_folder(&src, &dest).is_ok() {
+                            copied += 1;
+                        }
+                    }
+                    self.set_toast(format!("已复制 {copied} 项到当前目录"));
+                }
+            }
+        }
+        self.reload_items();
+        self.render_now(0.0);
+    }
+
+    fn handle_wheel(&mut self, delta: i16, wparam: WPARAM) {
+        let ctrl_down = (wparam.0 & 0x0008) != 0; // MK_CONTROL
+        let steps = delta as f32 / 120.0;
+        if ctrl_down && !self.settings_open {
+            self.config.icon_size = (self.config.icon_size + steps * 4.0).clamp(32.0, 80.0);
+            let _ = self.config.save();
+            self.render_now(0.0);
+        } else if !self.settings_open {
+            self.scroll_offset = (self.scroll_offset - steps * 46.0)
+                .clamp(0.0, self.renderer.last_max_scroll);
+            self.render_now(0.0);
+        }
+    }
+
+    fn handle_key_down(&mut self, vk: u32) {
+        unsafe {
+            if self.recording_hotkey {
+                if vk == VK_ESCAPE.0 as u32 {
+                    self.recording_hotkey = false;
+                    self.render_now(0.0);
+                    return;
+                }
+                // Ignore pure modifier presses until main key arrives
+                if matches!(
+                    vk as u16,
+                    x if x == VK_CONTROL.0
+                        || x == VK_MENU.0
+                        || x == VK_SHIFT.0
+                        || x == VK_LWIN.0
+                        || x == VK_RWIN.0
+                ) || vk == 0x11 || vk == 0x12 || vk == 0x10
+                {
+                    return;
+                }
+                let mut mods = 0u32;
+                if GetKeyState(VK_CONTROL.0 as i32) < 0 {
+                    mods |= MOD_CONTROL.0;
+                }
+                if GetKeyState(VK_MENU.0 as i32) < 0 {
+                    mods |= MOD_ALT.0;
+                }
+                if GetKeyState(VK_SHIFT.0 as i32) < 0 {
+                    mods |= MOD_SHIFT.0;
+                }
+                if GetKeyState(VK_LWIN.0 as i32) < 0 || GetKeyState(VK_RWIN.0 as i32) < 0 {
+                    mods |= MOD_WIN.0;
+                }
+                // Require at least one modifier or F1-F12
+                if mods != 0 || (0x70..=0x87).contains(&vk) {
+                    let hk = HotkeyConfig {
+                        mode: HotkeyMode::Combo,
+                        modifiers: mods,
+                        vk,
+                    };
+                    self.apply_new_hotkey(hk);
+                    self.render_now(0.0);
+                }
+                return;
+            }
+
+            if self.renaming_index.is_some() {
+                match vk as u16 {
+                    x if x == VK_ESCAPE.0 => {
+                        self.renaming_index = None;
+                        self.render_now(0.0);
+                    }
+                    x if x == VK_RETURN.0 => {
+                        self.commit_rename();
+                    }
+                    x if x == VK_BACK.0 => {
+                        self.rename_buffer.pop();
+                        self.render_now(0.0);
+                    }
+                    _ => {}
+                }
+                return;
+            }
+
+            let ctrl = GetKeyState(VK_CONTROL.0 as i32) < 0;
+            if ctrl && vk == b'F' as u32 && !self.settings_open {
+                self.search_focused = true;
+                self.render_now(0.0);
+                return;
+            }
+
+            match vk as u16 {
+                x if x == VK_ESCAPE.0 => {
+                    if !self.search_query.is_empty() {
+                        self.search_query.clear();
+                        self.scroll_offset = 0.0;
+                        self.render_now(0.0);
+                    } else if self.settings_open {
+                        self.settings_open = false;
+                        self.render_now(0.0);
+                    } else if self.subpath_stack.pop().is_some() {
+                        self.reload_items();
+                        self.render_now(0.0);
+                    } else {
+                        self.hide_drawer();
+                    }
+                }
+                x if x == VK_BACK.0 => {
+                    if self.search_focused {
+                        self.search_query.pop();
+                        self.scroll_offset = 0.0;
+                        self.render_now(0.0);
+                    } else if !self.settings_open && self.subpath_stack.pop().is_some() {
+                        self.reload_items();
+                        self.render_now(0.0);
+                    }
+                }
+                x if x == VK_RETURN.0 => {
+                    if let Some(idx) = self.selected_index {
+                        self.activate_item(idx);
+                    }
+                }
+                x if x == VK_F2.0 => {
+                    let is_real = matches!(
+                        self.config.tabs.get(self.config.active_tab_index).map(|t| &t.kind),
+                        Some(TabKind::RealFolder { .. })
+                    );
+                    if is_real && !self.settings_open {
+                        if let Some(idx) = self.selected_index {
+                            let filtered = filter_items(&self.items, &self.search_query);
+                            if let Some(it) = filtered.get(idx) {
+                                self.renaming_index = Some(idx);
+                                self.rename_buffer = it.name.clone();
+                                self.render_now(0.0);
+                            }
+                        }
+                    }
+                }
+                x if x == VK_DELETE.0 => {
+                    if !self.search_focused && !self.settings_open {
+                        if let Some(idx) = self.selected_index {
+                            self.delete_selected_item(idx);
+                            self.render_now(0.0);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn handle_char(&mut self, ch_code: u32) {
+        if self.recording_hotkey {
+            return;
+        }
+        let Some(c) = char::from_u32(ch_code) else {
+            return;
+        };
+        if c.is_control() {
+            return;
+        }
+        if self.renaming_index.is_some() {
+            self.rename_buffer.push(c);
+            self.render_now(0.0);
+            return;
+        }
+        if !self.settings_open {
+            self.search_focused = true;
+            self.search_query.push(c);
+            self.scroll_offset = 0.0;
+            self.render_now(0.0);
+        }
+    }
+
+    fn commit_rename(&mut self) {
+        let Some(idx) = self.renaming_index.take() else {
+            return;
+        };
+        let new_name = self.rename_buffer.clone();
+        let filtered = filter_items(&self.items, &self.search_query);
+        if let Some(item) = filtered.get(idx) {
+            match rename_item(&item.path, &new_name) {
+                Ok(_) => {
+                    self.reload_items();
+                    self.set_toast("重命名成功");
+                }
+                Err(e) => {
+                    self.set_toast(e);
+                }
+            }
+        }
+        self.render_now(0.0);
+    }
+}
+
+unsafe extern "system" fn wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    let ptr = windows::Win32::UI::WindowsAndMessaging::GetWindowLongPtrW(
+        hwnd,
+        windows::Win32::UI::WindowsAndMessaging::GWLP_USERDATA,
+    ) as *mut AppState;
+
+    if ptr.is_null() {
+        return DefWindowProcW(hwnd, msg, wparam, lparam);
+    }
+    let state = &mut *ptr;
+
+    if msg == state.msg_show_existing && state.msg_show_existing != 0 {
+        state.toggle_drawer();
+        return LRESULT(0);
+    }
+
+    match msg {
+        WM_ERASEBKGND => LRESULT(1),
+        WM_HOTKEY => {
+            if wparam.0 as i32 == HOTKEY_ID {
+                state.toggle_drawer();
+            }
+            LRESULT(0)
+        }
+        WM_APP_TOGGLE_PANEL => {
+            state.toggle_drawer();
+            LRESULT(0)
+        }
+        WM_APP_TRAY => {
+            let ev = (lparam.0 & 0xFFFF) as u32;
+            // WM_LBUTTONUP = 0x0202, WM_RBUTTONUP = 0x0205
+            if ev == 0x0202 {
+                state.toggle_drawer();
+            } else if ev == 0x0205 {
+                state._tray.show_context_menu();
+            }
+            LRESULT(0)
+        }
+        WM_COMMAND => {
+            let cmd = wparam.0 & 0xFFFF;
+            match cmd {
+                MENU_TOGGLE => state.toggle_drawer(),
+                MENU_SETTINGS => state.show_drawer(true),
+                MENU_AUTOSTART => {
+                    let next = !is_autostart_enabled();
+                    let _ = set_autostart_enabled(next);
+                    if state.vis == DrawerVis::Visible {
+                        state.render_now(0.0);
+                    }
+                }
+                MENU_EXIT => {
+                    let _ = DestroyWindow(hwnd);
+                }
+                _ => {}
+            }
+            LRESULT(0)
+        }
+        WM_ACTIVATE => {
+            let active = (wparam.0 & 0xFFFF) as u32;
+            if active == WA_INACTIVE
+                && state.vis == DrawerVis::Visible
+                && !state.config.pinned
+                && !state.in_modal_dialog
+                && !state.is_dragging
+                && !state.recording_hotkey
+            {
+                state.hide_drawer();
+            }
+            LRESULT(0)
+        }
+        WM_TIMER => {
+            match wparam.0 {
+                TIMER_ANIM => state.tick_animation(),
+                TIMER_HOTKEY_HEAL => state.hotkey.self_heal(),
+                TIMER_BACKDROP_REFRESH => {
+                    if state.vis == DrawerVis::Visible && !state.is_dragging && state.active_slider.is_none() {
+                        state.capture_backdrop();
+                        state.render_now(0.0);
+                    }
+                }
+                TIMER_TOAST => {
+                    let _ = KillTimer(hwnd, TIMER_TOAST);
+                    state.status_toast = None;
+                    if state.vis == DrawerVis::Visible {
+                        state.render_now(0.0);
+                    }
+                }
+                _ => {}
+            }
+            LRESULT(0)
+        }
+        WM_MOUSEMOVE => {
+            let x = (lparam.0 & 0xFFFF) as i16 as i32;
+            let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+            state.handle_mouse_move(x, y, wparam);
+            LRESULT(0)
+        }
+        WM_LBUTTONDOWN => {
+            let x = (lparam.0 & 0xFFFF) as i16 as i32;
+            let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+            state.handle_lbutton_down(x, y);
+            LRESULT(0)
+        }
+        WM_LBUTTONUP => {
+            state.handle_lbutton_up();
+            LRESULT(0)
+        }
+        WM_LBUTTONDBLCLK => {
+            let x = (lparam.0 & 0xFFFF) as i16 as i32;
+            let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+            state.handle_lbutton_dblclk(x, y);
+            LRESULT(0)
+        }
+        WM_RBUTTONUP => {
+            let x = (lparam.0 & 0xFFFF) as i16 as i32;
+            let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+            state.handle_rbutton_up(x, y);
+            LRESULT(0)
+        }
+        WM_MOUSEWHEEL => {
+            let delta = ((wparam.0 >> 16) & 0xFFFF) as i16;
+            state.handle_wheel(delta, wparam);
+            LRESULT(0)
+        }
+        WM_DROPFILES => {
+            state.handle_drop_files(HDROP(wparam.0 as *mut std::ffi::c_void));
+            LRESULT(0)
+        }
+        WM_KEYDOWN => {
+            state.handle_key_down(wparam.0 as u32);
+            LRESULT(0)
+        }
+        WM_CHAR => {
+            state.handle_char(wparam.0 as u32);
+            LRESULT(0)
+        }
+        WM_DPICHANGED => {
+            if state.vis == DrawerVis::Visible {
+                state.compute_dock_geometry();
+                let _ = SetWindowPos(
+                    hwnd,
+                    HWND_TOPMOST,
+                    state.dock_x,
+                    state.dock_y,
+                    state.win_w,
+                    state.win_h,
+                    SWP_NOACTIVATE,
+                );
+                state.capture_backdrop();
+                state.render_now(0.0);
+            }
+            LRESULT(0)
+        }
+        WM_DESTROY => {
+            PostQuitMessage(0);
+            LRESULT(0)
+        }
+        _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+}
