@@ -1,6 +1,6 @@
 use crate::backdrop::{capture_screen_rect, enable_exclude_from_capture};
 use crate::config::{
-    is_autostart_enabled, set_autostart_enabled, to_wide_null, AppConfig, GlassConfig, GlassTheme,
+    is_autostart_enabled, set_autostart_enabled, to_wide_null, AppConfig, GlassConfig,
     HotkeyConfig, HotkeyMode, TabConfig, TabKind, ViewMode,
 };
 use crate::dragdrop::{extract_dropped_files, start_file_drag_out};
