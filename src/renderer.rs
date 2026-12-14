@@ -112,8 +112,6 @@ pub enum HitAction {
     FileItem(usize),
     FileAreaBackground,
     // Settings actions
-    PresetHotkeyAltSpace,
-    PresetHotkeyF7,
     PresetHotkeyDoubleCtrl,
     RecordCustomHotkey,
     SetTheme(GlassTheme),
@@ -121,9 +119,7 @@ pub enum HitAction {
     SliderRefraction(UiRect),
     SliderAberration(UiRect),
     SliderRadius(UiRect),
-    SliderWidth(UiRect),
     ToggleAutostart,
-    AddFolderTab,
     AddVirtualTab,
     ResetGlassDefaults,
 }
@@ -140,13 +136,11 @@ pub enum SliderKind {
     Refraction,
     Aberration,
     Radius,
-    Width,
 }
 
 pub struct UiFrameState<'a> {
     pub config: &'a AppConfig,
     pub items: &'a [&'a FileItem],
-    pub total_items_in_tab: usize,
     pub settings_open: bool,
     pub subpath_label: Option<&'a str>,
     pub search_query: &'a str,
@@ -615,65 +609,37 @@ impl GlassRenderer {
         let inner_x = card.x + pad;
         let inner_w = card.w - pad * 2.0;
 
-        // 1. Header Bar
+        // Subtle vertical left-edge drag-to-resize grip indicator
+        let grip_rect = UiRect {
+            x: card.x + 5.0,
+            y: card.y + card.h * 0.5 - 19.0,
+            w: 3.0,
+            h: 38.0,
+        };
+        fill_round(ctx, grip_rect, 1.5, &brush_border, None);
+
+        // 1. Unified Compact Top Bar (Tabs on left in Files mode; Back + Title in Settings mode)
         let header_y = card.y + 14.0;
-        let header_h = 34.0;
-        let mut title_x = inner_x;
-
-        if state.settings_open || state.subpath_label.is_some() {
-            let back_rect = UiRect {
-                x: inner_x,
-                y: header_y + 2.0,
-                w: 30.0,
-                h: 30.0,
-            };
-            let bg = if back_rect.contains(state.mouse_dip.0, state.mouse_dip.1) {
-                &brush_pill_hover
-            } else {
-                &brush_pill
-            };
-            fill_round(ctx, back_rect, 10.0, bg, Some((&brush_border, 1.0)));
-            draw_back_arrow(ctx, back_rect, &brush_text);
-            self.hit_boxes.push(HitBox {
-                rect: back_rect,
-                action: HitAction::HeaderBack,
-            });
-            title_x += 38.0;
-        }
-
-        let title_str = if state.settings_open {
-            "GlassDock 设置".to_string()
-        } else if let Some(sub) = state.subpath_label {
-            sub.to_string()
-        } else {
-            format!("GlassDock · {}", state.total_items_in_tab)
-        };
-        let title_rect = UiRect {
-            x: title_x,
-            y: header_y,
-            w: (inner_x + inner_w - 110.0 - title_x).max(60.0),
-            h: header_h,
-        };
-        draw_text_single(ctx, &self.font_title, &title_str, title_rect, &brush_text);
+        let header_h = 32.0;
 
         // Right header icon buttons: Pin, ViewMode, Settings
         let btn_size = 30.0;
         let btn_gap = 6.0;
         let settings_btn = UiRect {
             x: inner_x + inner_w - btn_size,
-            y: header_y + 2.0,
+            y: header_y + 1.0,
             w: btn_size,
             h: btn_size,
         };
         let view_btn = UiRect {
             x: settings_btn.x - btn_size - btn_gap,
-            y: header_y + 2.0,
+            y: header_y + 1.0,
             w: btn_size,
             h: btn_size,
         };
         let pin_btn = UiRect {
             x: view_btn.x - btn_size - btn_gap,
-            y: header_y + 2.0,
+            y: header_y + 1.0,
             w: btn_size,
             h: btn_size,
         };
@@ -717,7 +683,7 @@ impl GlassRenderer {
             action: HitAction::ToggleViewMode,
         });
 
-        // Settings gear
+        // Settings tune button
         let set_bg = if state.settings_open {
             &brush_pill_active
         } else if state.hovered_header_btn == Some(2) {
@@ -739,7 +705,7 @@ impl GlassRenderer {
                 1.0,
             )),
         );
-        draw_gear_icon(
+        draw_tune_icon(
             ctx,
             settings_btn,
             if state.settings_open {
@@ -753,9 +719,33 @@ impl GlassRenderer {
             action: HitAction::ToggleSettings,
         });
 
-        let mut cursor_y = header_y + header_h + 10.0;
-
         if state.settings_open {
+            let back_rect = UiRect {
+                x: inner_x,
+                y: header_y + 1.0,
+                w: 30.0,
+                h: 30.0,
+            };
+            let bg = if back_rect.contains(state.mouse_dip.0, state.mouse_dip.1) {
+                &brush_pill_hover
+            } else {
+                &brush_pill
+            };
+            fill_round(ctx, back_rect, 10.0, bg, Some((&brush_border, 1.0)));
+            draw_back_arrow(ctx, back_rect, &brush_text);
+            self.hit_boxes.push(HitBox {
+                rect: back_rect,
+                action: HitAction::HeaderBack,
+            });
+            let title_rect = UiRect {
+                x: inner_x + 38.0,
+                y: header_y,
+                w: (pin_btn.x - (inner_x + 46.0)).max(60.0),
+                h: header_h,
+            };
+            draw_text_single(ctx, &self.font_title, "设置", title_rect, &brush_text);
+
+            let cursor_y = header_y + header_h + 12.0;
             self.draw_settings_view(
                 ctx,
                 inner_x,
@@ -776,19 +766,40 @@ impl GlassRenderer {
             return Ok(());
         }
 
-        // 2. Tab Bar
+        // Left side of top bar in Files mode: Tab pills + '+' button
         let tab_h = 30.0;
         let mut tx = inner_x;
-        let max_tab_right = inner_x + inner_w - 34.0;
+        if state.subpath_label.is_some() {
+            let back_rect = UiRect {
+                x: tx,
+                y: header_y + 1.0,
+                w: 30.0,
+                h: 30.0,
+            };
+            let bg = if back_rect.contains(state.mouse_dip.0, state.mouse_dip.1) {
+                &brush_pill_hover
+            } else {
+                &brush_pill
+            };
+            fill_round(ctx, back_rect, 10.0, bg, Some((&brush_border, 1.0)));
+            draw_back_arrow(ctx, back_rect, &brush_text);
+            self.hit_boxes.push(HitBox {
+                rect: back_rect,
+                action: HitAction::HeaderBack,
+            });
+            tx += 36.0;
+        }
+
+        let max_tab_right = pin_btn.x - 38.0;
         for (i, tab) in state.config.tabs.iter().enumerate() {
-            let label_w = measure_text_width(&self.font_small, &tab.name).clamp(38.0, 110.0);
-            let pill_w = label_w + 22.0;
+            let label_w = measure_text_width(&self.font_small, &tab.name).clamp(36.0, 96.0);
+            let pill_w = label_w + 20.0;
             if tx + pill_w > max_tab_right && i > 0 {
                 break;
             }
             let rect = UiRect {
                 x: tx,
-                y: cursor_y,
+                y: header_y + 1.0,
                 w: pill_w,
                 h: tab_h,
             };
@@ -809,9 +820,9 @@ impl GlassRenderer {
             fill_round(ctx, rect, 15.0, bg, Some((border, 1.0)));
 
             let text_rect = UiRect {
-                x: rect.x + 10.0,
+                x: rect.x + 8.0,
                 y: rect.y,
-                w: rect.w - 20.0,
+                w: rect.w - 16.0,
                 h: rect.h,
             };
             draw_text_centered(
@@ -830,8 +841,8 @@ impl GlassRenderer {
 
         // '+' Add tab button
         let add_tab_rect = UiRect {
-            x: tx.min(inner_x + inner_w - 30.0),
-            y: cursor_y,
+            x: tx.min(pin_btn.x - 36.0),
+            y: header_y + 1.0,
             w: 30.0,
             h: tab_h,
         };
@@ -847,7 +858,7 @@ impl GlassRenderer {
             action: HitAction::AddTabMenu,
         });
 
-        cursor_y += tab_h + 10.0;
+        let mut cursor_y = header_y + header_h + 10.0;
 
         // 3. Search Bar
         let search_rect = UiRect {
@@ -961,7 +972,7 @@ impl GlassRenderer {
                 .map(|t| &t.kind)
             {
                 Some(TabKind::Virtual { .. }) if state.search_query.is_empty() => {
-                    "暂无收藏文件\n将桌面或文件夹中的文件直接拖入此处即可"
+                    "盒子还是空的\n拖入文件或文件夹，或按 Ctrl+V 粘贴截图"
                 }
                 _ if !state.search_query.is_empty() => "没有匹配的文件",
                 _ => "此文件夹为空\n也可拖入文件复制到这里",
@@ -1252,7 +1263,7 @@ impl GlassRenderer {
         brush_accent_border: &ID2D1SolidColorBrush,
         brush_danger: &ID2D1SolidColorBrush,
     ) -> windows::core::Result<()> {
-        // Section 1: Hotkey
+        // Section 1: Hotkey (Double Ctrl + Custom Record)
         let hk_label = format!("全局唤出热键（当前: {}）", format_hotkey(&state.config.hotkey));
         draw_text_single(
             ctx,
@@ -1263,48 +1274,50 @@ impl GlassRenderer {
         );
         y += 24.0;
 
-        let pill_w = (w - 12.0) / 3.0;
-        let is_alt_space = state.config.hotkey.mode == HotkeyMode::Combo
-            && state.config.hotkey.modifiers == 1
-            && state.config.hotkey.vk == 0x20;
-        let is_f7 = state.config.hotkey.mode == HotkeyMode::Combo
-            && state.config.hotkey.modifiers == 0
-            && state.config.hotkey.vk == 0x76;
+        let hk_pill_w = (w - 6.0) / 2.0;
         let is_dbl_ctrl = state.config.hotkey.mode == HotkeyMode::DoubleCtrl;
 
-        let presets = [
-            ("Alt + Space", is_alt_space, HitAction::PresetHotkeyAltSpace),
-            ("F7", is_f7, HitAction::PresetHotkeyF7),
-            ("双击 Ctrl", is_dbl_ctrl, HitAction::PresetHotkeyDoubleCtrl),
-        ];
-        for (i, (label, active, action)) in presets.into_iter().enumerate() {
-            let r = UiRect {
-                x: x + i as f32 * (pill_w + 6.0),
-                y,
-                w: pill_w,
-                h: 30.0,
-            };
-            let bg = if active {
-                brush_pill_active
-            } else if r.contains(state.mouse_dip.0, state.mouse_dip.1) {
-                brush_pill_hover
-            } else {
-                brush_pill
-            };
-            let brd = if active { brush_accent_border } else { brush_border };
-            fill_round(ctx, r, 10.0, bg, Some((brd, 1.0)));
-            draw_text_centered(ctx, &self.font_small, label, r, brush_text);
-            self.hit_boxes.push(HitBox { rect: r, action });
-        }
-        y += 36.0;
-
-        let rec_rect = UiRect { x, y, w, h: 30.0 };
-        let rec_label = if state.recording_hotkey {
-            "请按下要绑定的快捷键组合... (Esc 取消)"
-        } else {
-            "录制自定义快捷键"
+        let dbl_rect = UiRect {
+            x,
+            y,
+            w: hk_pill_w,
+            h: 32.0,
         };
-        let rec_bg = if state.recording_hotkey {
+        let dbl_bg = if is_dbl_ctrl {
+            brush_pill_active
+        } else if dbl_rect.contains(state.mouse_dip.0, state.mouse_dip.1) {
+            brush_pill_hover
+        } else {
+            brush_pill
+        };
+        fill_round(
+            ctx,
+            dbl_rect,
+            10.0,
+            dbl_bg,
+            Some((if is_dbl_ctrl { brush_accent_border } else { brush_border }, 1.0)),
+        );
+        draw_text_centered(ctx, &self.font_small, "双击 Ctrl（默认）", dbl_rect, brush_text);
+        self.hit_boxes.push(HitBox {
+            rect: dbl_rect,
+            action: HitAction::PresetHotkeyDoubleCtrl,
+        });
+
+        let rec_rect = UiRect {
+            x: x + hk_pill_w + 6.0,
+            y,
+            w: hk_pill_w,
+            h: 32.0,
+        };
+        let is_custom = !is_dbl_ctrl;
+        let rec_label = if state.recording_hotkey {
+            "请按下按键... (Esc 取消)"
+        } else if is_custom {
+            "重新录制自定义"
+        } else {
+            "自定义快捷键"
+        };
+        let rec_bg = if state.recording_hotkey || is_custom {
             brush_pill_active
         } else if rec_rect.contains(state.mouse_dip.0, state.mouse_dip.1) {
             brush_pill_hover
@@ -1317,7 +1330,7 @@ impl GlassRenderer {
             10.0,
             rec_bg,
             Some((
-                if state.recording_hotkey {
+                if state.recording_hotkey || is_custom {
                     brush_accent_border
                 } else {
                     brush_border
@@ -1330,7 +1343,7 @@ impl GlassRenderer {
             rect: rec_rect,
             action: HitAction::RecordCustomHotkey,
         });
-        y += 34.0;
+        y += 38.0;
 
         if let Some(err) = state.hotkey_error {
             draw_text_single(
@@ -1355,6 +1368,7 @@ impl GlassRenderer {
         );
         y += 24.0;
 
+        let pill_w = (w - 12.0) / 3.0;
         let themes = [
             ("跟随系统", GlassTheme::System),
             ("清透冰晶", GlassTheme::Light),
@@ -1390,18 +1404,18 @@ impl GlassRenderer {
         }
         y += 40.0;
 
-        // Section 3: Real-time Liquid Glass Shader Sliders
+        // Section 3: Real-time Liquid Glass Shader Sliders (Width adjusted by dragging left edge)
         draw_text_single(
             ctx,
             &self.font_small,
-            "液态玻璃实时调参（拖动即时预览）",
+            "液态玻璃调参（左边缘可拖拽调整宽度）",
             UiRect { x, y, w, h: 20.0 },
             brush_muted,
         );
         y += 24.0;
 
         let g = &state.config.glass;
-        let sliders: [(&str, String, f32, fn(UiRect) -> HitAction); 5] = [
+        let sliders: [(&str, String, f32, fn(UiRect) -> HitAction); 4] = [
             (
                 "模糊强度",
                 format!("{:.0} px", g.blur_px),
@@ -1425,12 +1439,6 @@ impl GlassRenderer {
                 format!("{:.0} px", g.corner_radius),
                 (g.corner_radius - 8.0) / 28.0,
                 HitAction::SliderRadius,
-            ),
-            (
-                "抽屉宽度",
-                format!("{:.0} px", g.panel_width),
-                (g.panel_width - 300.0) / 260.0,
-                HitAction::SliderWidth,
             ),
         ];
 
@@ -1570,36 +1578,12 @@ impl GlassRenderer {
         });
         y += 42.0;
 
-        let half_w = (w - 8.0) * 0.5;
-        let btn_folder = UiRect {
+        let btn_virt = UiRect {
             x,
             y,
-            w: half_w,
+            w,
             h: 32.0,
         };
-        let btn_virt = UiRect {
-            x: x + half_w + 8.0,
-            y,
-            w: half_w,
-            h: 32.0,
-        };
-        fill_round(
-            ctx,
-            btn_folder,
-            10.0,
-            if btn_folder.contains(state.mouse_dip.0, state.mouse_dip.1) {
-                brush_pill_hover
-            } else {
-                brush_pill
-            },
-            Some((brush_border, 1.0)),
-        );
-        draw_text_centered(ctx, &self.font_small, "+ 映射文件夹标签", btn_folder, brush_text);
-        self.hit_boxes.push(HitBox {
-            rect: btn_folder,
-            action: HitAction::AddFolderTab,
-        });
-
         fill_round(
             ctx,
             btn_virt,
@@ -1611,7 +1595,7 @@ impl GlassRenderer {
             },
             Some((brush_border, 1.0)),
         );
-        draw_text_centered(ctx, &self.font_small, "+ 新建虚拟收藏", btn_virt, brush_text);
+        draw_text_centered(ctx, &self.font_small, "+ 新建空白分组", btn_virt, brush_text);
         self.hit_boxes.push(HitBox {
             rect: btn_virt,
             action: HitAction::AddVirtualTab,
@@ -1885,32 +1869,29 @@ unsafe fn draw_view_icon(
     }
 }
 
-unsafe fn draw_gear_icon(ctx: &ID2D1RenderTarget, r: UiRect, b: &ID2D1SolidColorBrush) {
+/// Modern 3-bar Control-Center style sliders icon for Settings.
+unsafe fn draw_tune_icon(ctx: &ID2D1RenderTarget, r: UiRect, b: &ID2D1SolidColorBrush) {
     let cx = r.x + r.w * 0.5;
     let cy = r.y + r.h * 0.5;
-    let ell = windows::Win32::Graphics::Direct2D::D2D1_ELLIPSE {
-        point: D2D_POINT_2F { x: cx, y: cy },
-        radiusX: 3.6,
-        radiusY: 3.6,
-    };
-    ctx.DrawEllipse(&ell, b, 1.6, None);
-    for i in 0..6 {
-        let ang = (i as f32) * std::f32::consts::FRAC_PI_3;
-        let dx = ang.cos();
-        let dy = ang.sin();
+    let bars = [(-4.5_f32, -2.2_f32), (0.0_f32, 2.5_f32), (4.5_f32, -1.0_f32)];
+    for (dy, knob_dx) in bars {
+        let y = cy + dy;
         ctx.DrawLine(
-            D2D_POINT_2F {
-                x: cx + dx * 5.2,
-                y: cy + dy * 5.2,
-            },
-            D2D_POINT_2F {
-                x: cx + dx * 7.2,
-                y: cy + dy * 7.2,
-            },
+            D2D_POINT_2F { x: cx - 6.0, y },
+            D2D_POINT_2F { x: cx + 6.0, y },
             b,
-            1.7,
+            1.5,
             None,
         );
+        let ell = windows::Win32::Graphics::Direct2D::D2D1_ELLIPSE {
+            point: D2D_POINT_2F {
+                x: cx + knob_dx,
+                y,
+            },
+            radiusX: 2.0,
+            radiusY: 2.0,
+        };
+        ctx.FillEllipse(&ell, b);
     }
 }
 

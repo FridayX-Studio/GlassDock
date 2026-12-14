@@ -2,18 +2,14 @@ use serde::{Deserialize, Serialize};
 use std::ffi::OsString;
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::path::PathBuf;
-use windows::core::{PCWSTR, PWSTR};
+use windows::core::PCWSTR;
 use windows::Win32::Foundation::ERROR_SUCCESS;
-use windows::Win32::System::Com::CoTaskMemFree;
 use windows::Win32::System::Registry::{
     RegCloseKey, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
     HKEY, HKEY_CURRENT_USER, KEY_READ, KEY_WRITE, REG_DWORD, REG_SZ,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    MOD_ALT, MOD_CONTROL, MOD_SHIFT, MOD_WIN, VK_SPACE,
-};
-use windows::Win32::UI::Shell::{
-    FOLDERID_Desktop, FOLDERID_Downloads, SHGetKnownFolderPath, KF_FLAG_DEFAULT,
+    MOD_ALT, MOD_CONTROL, MOD_SHIFT, MOD_WIN,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -32,9 +28,9 @@ pub struct HotkeyConfig {
 impl Default for HotkeyConfig {
     fn default() -> Self {
         Self {
-            mode: HotkeyMode::Combo,
-            modifiers: MOD_ALT.0,
-            vk: VK_SPACE.0 as u32,
+            mode: HotkeyMode::DoubleCtrl,
+            modifiers: 0,
+            vk: 0,
         }
     }
 }
@@ -95,12 +91,16 @@ impl GlassConfig {
         self.refraction = self.refraction.clamp(0.0, 1.0);
         self.chromatic_aberration = self.chromatic_aberration.clamp(0.0, 1.0);
         self.corner_radius = self.corner_radius.clamp(8.0, 36.0);
-        self.panel_width = self.panel_width.clamp(300.0, 560.0);
+        self.panel_width = self.panel_width.clamp(280.0, 720.0);
     }
 }
 
+pub const CURRENT_CONFIG_VERSION: u32 = 2;
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AppConfig {
+    #[serde(default)]
+    pub config_version: u32,
     pub hotkey: HotkeyConfig,
     pub tabs: Vec<TabConfig>,
     pub active_tab_index: usize,
@@ -112,28 +112,14 @@ pub struct AppConfig {
 
 impl Default for AppConfig {
     fn default() -> Self {
-        let mut tabs = Vec::new();
-        if let Some(desktop) = known_folder_path(&FOLDERID_Desktop) {
-            tabs.push(TabConfig {
-                id: "desktop".to_string(),
-                name: "桌面".to_string(),
-                kind: TabKind::RealFolder { path: desktop },
-            });
-        }
-        if let Some(downloads) = known_folder_path(&FOLDERID_Downloads) {
-            tabs.push(TabConfig {
-                id: "downloads".to_string(),
-                name: "下载".to_string(),
-                kind: TabKind::RealFolder { path: downloads },
-            });
-        }
-        tabs.push(TabConfig {
-            id: "favorites".to_string(),
-            name: "常用收藏".to_string(),
+        let tabs = vec![TabConfig {
+            id: "box_1".to_string(),
+            name: "文件盒".to_string(),
             kind: TabKind::Virtual { items: Vec::new() },
-        });
+        }];
 
         Self {
+            config_version: CURRENT_CONFIG_VERSION,
             hotkey: HotkeyConfig::default(),
             tabs,
             active_tab_index: 0,
@@ -161,10 +147,33 @@ impl AppConfig {
         PathBuf::from("glassdock.json")
     }
 
+    pub fn clips_dir() -> PathBuf {
+        if let Ok(exe) = std::env::current_exe() {
+            if let Some(dir) = exe.parent() {
+                if is_dir_writable(dir) {
+                    return dir.join("GlassDock_Clips");
+                }
+            }
+        }
+        if let Ok(appdata) = std::env::var("APPDATA") {
+            return PathBuf::from(appdata).join("GlassDock").join("Clips");
+        }
+        PathBuf::from("GlassDock_Clips")
+    }
+
     pub fn load() -> Self {
         let path = Self::config_path();
         if let Ok(text) = std::fs::read_to_string(&path) {
             if let Ok(mut cfg) = serde_json::from_str::<AppConfig>(&text) {
+                if cfg.config_version < CURRENT_CONFIG_VERSION {
+                    cfg.config_version = CURRENT_CONFIG_VERSION;
+                    cfg.hotkey = HotkeyConfig::default();
+                    cfg.tabs = Self::default().tabs;
+                    cfg.active_tab_index = 0;
+                    cfg.sanitize();
+                    let _ = cfg.save();
+                    return cfg;
+                }
                 cfg.sanitize();
                 return cfg;
             }
@@ -210,17 +219,6 @@ fn is_dir_writable(dir: &std::path::Path) -> bool {
         true
     } else {
         false
-    }
-}
-
-fn known_folder_path(folder_id: &windows::core::GUID) -> Option<String> {
-    unsafe {
-        let raw: PWSTR = SHGetKnownFolderPath(folder_id, KF_FLAG_DEFAULT, None).ok()?;
-        let len = (0..).take_while(|&i| *raw.0.add(i) != 0).count();
-        let slice = std::slice::from_raw_parts(raw.0, len);
-        let os = OsString::from_wide(slice);
-        CoTaskMemFree(Some(raw.0 as *const std::ffi::c_void));
-        Some(os.to_string_lossy().into_owned())
     }
 }
 
@@ -418,11 +416,17 @@ mod tests {
     }
 
     #[test]
+    fn default_is_blank_virtual_box_with_double_ctrl() {
+        let cfg = AppConfig::default();
+        assert_eq!(cfg.hotkey.mode, HotkeyMode::DoubleCtrl);
+        assert_eq!(cfg.tabs.len(), 1);
+        assert_eq!(cfg.tabs[0].name, "文件盒");
+        assert!(matches!(&cfg.tabs[0].kind, TabKind::Virtual { items } if items.is_empty()));
+    }
+
+    #[test]
     fn hotkey_label_formatting() {
-        assert_eq!(
-            mod_label(MOD_ALT.0, VK_SPACE.0 as u32),
-            "Alt + Space"
-        );
+        assert_eq!(mod_label(MOD_ALT.0, 0x20), "Alt + Space");
         assert_eq!(mod_label(0, 0x76), "F7");
         assert_eq!(mod_label(MOD_CONTROL.0 | MOD_SHIFT.0, b'Q' as u32), "Ctrl + Shift + Q");
     }

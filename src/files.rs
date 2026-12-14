@@ -1,20 +1,25 @@
 use crate::config::{to_wide_null, TabConfig, TabKind};
 use std::ffi::OsString;
+use std::io::BufWriter;
 use std::os::windows::ffi::OsStringExt;
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 use windows::core::PCWSTR;
-use windows::Win32::Foundation::{BOOL, FALSE, HGLOBAL, HWND, POINT, TRUE};
-use windows::Win32::System::Com::{CoCreateInstance, CoTaskMemFree, CLSCTX_ALL};
+use windows::Win32::Foundation::{BOOL, FALSE, HGLOBAL, HWND, POINT, SYSTEMTIME, TRUE};
+use windows::Win32::Graphics::Gdi::{
+    CreateCompatibleDC, DeleteDC, GetDIBits, GetObjectW, BITMAP, BITMAPINFO, BITMAPINFOHEADER,
+    BI_RGB, DIB_RGB_COLORS, HBITMAP,
+};
 use windows::Win32::System::DataExchange::{
-    CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
+    CloseClipboard, EmptyClipboard, GetClipboardData, IsClipboardFormatAvailable, OpenClipboard,
+    SetClipboardData,
 };
 use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
-use windows::Win32::System::Ole::{CF_HDROP, CF_UNICODETEXT};
+use windows::Win32::System::Ole::{CF_BITMAP, CF_HDROP, CF_UNICODETEXT};
+use windows::Win32::System::SystemInformation::GetLocalTime;
 use windows::Win32::UI::Shell::{
-    FileOpenDialog, IFileOpenDialog, SHFileOperationW, ShellExecuteW, DROPFILES,
-    FOS_FORCEFILESYSTEM, FOS_PICKFOLDERS, FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FO_DELETE,
-    SHFILEOPSTRUCTW, SIGDN_FILESYSPATH,
+    DragQueryFileW, SHFileOperationW, ShellExecuteW, DROPFILES, FOF_ALLOWUNDO,
+    FOF_NOCONFIRMATION, FO_DELETE, HDROP, SHFILEOPSTRUCTW,
 };
 use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 
@@ -281,25 +286,162 @@ pub fn delete_to_recycle_bin(hwnd: HWND, path: &Path) -> bool {
     unsafe { SHFileOperationW(&mut op) == 0 && op.fAnyOperationsAborted.0 == 0 }
 }
 
-pub fn pick_folder(hwnd: HWND) -> Option<PathBuf> {
+#[derive(Debug)]
+pub enum PasteResult {
+    Files(Vec<PathBuf>),
+    ImageSaved(PathBuf),
+    Text(String),
+    Empty,
+}
+
+pub fn paste_from_clipboard(hwnd: HWND, clips_dir: &Path) -> PasteResult {
     unsafe {
-        let dialog: IFileOpenDialog =
-            CoCreateInstance(&FileOpenDialog, None, CLSCTX_ALL).ok()?;
-        let opts = dialog.GetOptions().ok()?;
-        dialog
-            .SetOptions(opts | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM)
-            .ok()?;
-        if dialog.Show(hwnd).is_err() {
-            return None;
+        if OpenClipboard(hwnd).is_err() {
+            return PasteResult::Empty;
         }
-        let item = dialog.GetResult().ok()?;
-        let pwstr = item.GetDisplayName(SIGDN_FILESYSPATH).ok()?;
-        let len = (0..).take_while(|&i| *pwstr.0.add(i) != 0).count();
-        let slice = std::slice::from_raw_parts(pwstr.0, len);
-        let os = OsString::from_wide(slice);
-        CoTaskMemFree(Some(pwstr.0 as *const std::ffi::c_void));
-        Some(PathBuf::from(os))
+
+        let res = (|| {
+            // 1. Files copied in Explorer or another app
+            if IsClipboardFormatAvailable(CF_HDROP.0 as u32).is_ok() {
+                if let Ok(h) = GetClipboardData(CF_HDROP.0 as u32) {
+                    let hdrop = HDROP(h.0);
+                    let count = DragQueryFileW(hdrop, 0xFFFFFFFF, None);
+                    let mut paths = Vec::new();
+                    for i in 0..count {
+                        let len = DragQueryFileW(hdrop, i, None);
+                        if len == 0 {
+                            continue;
+                        }
+                        let mut buf = vec![0u16; (len + 1) as usize];
+                        let copied = DragQueryFileW(hdrop, i, Some(&mut buf));
+                        if copied > 0 {
+                            paths.push(PathBuf::from(String::from_utf16_lossy(&buf[..copied as usize])));
+                        }
+                    }
+                    if !paths.is_empty() {
+                        return PasteResult::Files(paths);
+                    }
+                }
+            }
+
+            // 2. Screenshot / image bitmap -> save as PNG inside clips_dir
+            if IsClipboardFormatAvailable(CF_BITMAP.0 as u32).is_ok() {
+                if let Ok(h) = GetClipboardData(CF_BITMAP.0 as u32) {
+                    let hbm = HBITMAP(h.0);
+                    if let Some(saved) = save_hbitmap_to_png(hbm, clips_dir) {
+                        return PasteResult::ImageSaved(saved);
+                    }
+                }
+            }
+
+            // 3. Plain Unicode text
+            if IsClipboardFormatAvailable(CF_UNICODETEXT.0 as u32).is_ok() {
+                if let Ok(h) = GetClipboardData(CF_UNICODETEXT.0 as u32) {
+                    let hmem = HGLOBAL(h.0);
+                    let ptr = GlobalLock(hmem) as *const u16;
+                    if !ptr.is_null() {
+                        let len = (0..).take_while(|&i| *ptr.add(i) != 0).count();
+                        let slice = std::slice::from_raw_parts(ptr, len);
+                        let s = String::from_utf16_lossy(slice);
+                        let _ = GlobalUnlock(hmem);
+                        if !s.trim().is_empty() {
+                            return PasteResult::Text(s);
+                        }
+                    }
+                }
+            }
+
+            PasteResult::Empty
+        })();
+
+        let _ = CloseClipboard();
+        res
     }
+}
+
+unsafe fn save_hbitmap_to_png(hbm: HBITMAP, clips_dir: &Path) -> Option<PathBuf> {
+    if hbm.is_invalid() {
+        return None;
+    }
+    let mut bm = BITMAP::default();
+    if GetObjectW(
+        hbm,
+        std::mem::size_of::<BITMAP>() as i32,
+        Some(&mut bm as *mut BITMAP as *mut std::ffi::c_void),
+    ) == 0
+    {
+        return None;
+    }
+    let w = bm.bmWidth.max(1) as u32;
+    let h = bm.bmHeight.max(1) as u32;
+
+    let hdc = CreateCompatibleDC(None);
+    if hdc.is_invalid() {
+        return None;
+    }
+
+    let mut bmi = BITMAPINFO::default();
+    bmi.bmiHeader = BITMAPINFOHEADER {
+        biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+        biWidth: w as i32,
+        biHeight: -(h as i32), // top-down
+        biPlanes: 1,
+        biBitCount: 32,
+        biCompression: BI_RGB.0,
+        ..Default::default()
+    };
+
+    let mut pixels = vec![0u8; (w * h * 4) as usize];
+    let lines = GetDIBits(
+        hdc,
+        hbm,
+        0,
+        h,
+        Some(pixels.as_mut_ptr() as *mut std::ffi::c_void),
+        &mut bmi,
+        DIB_RGB_COLORS,
+    );
+    let _ = DeleteDC(hdc);
+    if lines == 0 {
+        return None;
+    }
+
+    let has_alpha = pixels.chunks_exact(4).any(|px| px[3] != 0);
+    for px in pixels.chunks_exact_mut(4) {
+        px.swap(0, 2); // BGRA -> RGBA
+        if !has_alpha {
+            px[3] = 255;
+        }
+    }
+
+    if std::fs::create_dir_all(clips_dir).is_err() {
+        return None;
+    }
+
+    let st: SYSTEMTIME = GetLocalTime();
+    let base = format!(
+        "截图_{:04}{:02}{:02}_{:02}{:02}{:02}",
+        st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond
+    );
+    let mut dest = clips_dir.join(format!("{base}.png"));
+    if dest.exists() {
+        for i in 1..1000 {
+            let candidate = clips_dir.join(format!("{base}_{i}.png"));
+            if !candidate.exists() {
+                dest = candidate;
+                break;
+            }
+        }
+    }
+
+    let file = std::fs::File::create(&dest).ok()?;
+    let writer = BufWriter::new(file);
+    let mut encoder = png::Encoder::new(writer, w, h);
+    encoder.set_color(png::ColorType::Rgba);
+    encoder.set_depth(png::BitDepth::Eight);
+    let mut png_writer = encoder.write_header().ok()?;
+    png_writer.write_image_data(&pixels).ok()?;
+    Some(dest)
 }
 
 pub fn copy_into_folder(src: &Path, dest_dir: &Path) -> Result<PathBuf, String> {

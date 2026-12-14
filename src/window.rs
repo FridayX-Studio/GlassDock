@@ -6,8 +6,8 @@ use crate::config::{
 use crate::dragdrop::{extract_dropped_files, start_file_drag_out};
 use crate::files::{
     copy_file_to_clipboard, copy_into_folder, copy_text_to_clipboard, delete_to_recycle_bin,
-    filter_items, load_tab_items, open_item, pick_folder, rename_item, reveal_in_explorer,
-    FileItem,
+    filter_items, load_tab_items, open_item, paste_from_clipboard, rename_item,
+    reveal_in_explorer, FileItem, PasteResult,
 };
 use crate::hotkey::{HotkeyManager, HOTKEY_ID, WM_APP_TOGGLE_PANEL};
 use crate::icons::IconCache;
@@ -25,20 +25,20 @@ use windows::Win32::Graphics::Gdi::{
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetKeyState, MOD_ALT, MOD_CONTROL, MOD_SHIFT, MOD_WIN, VK_BACK, VK_CONTROL, VK_DELETE,
-    VK_ESCAPE, VK_F2, VK_LWIN, VK_MENU, VK_RETURN, VK_RWIN, VK_SHIFT,
+    GetKeyState, ReleaseCapture, SetCapture, MOD_ALT, MOD_CONTROL, MOD_SHIFT, MOD_WIN, VK_BACK,
+    VK_CONTROL, VK_DELETE, VK_ESCAPE, VK_F2, VK_LWIN, VK_MENU, VK_RETURN, VK_RWIN, VK_SHIFT,
 };
 use windows::Win32::UI::Shell::{DragAcceptFiles, HDROP};
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
-    GetCursorPos, KillTimer, PostQuitMessage, RegisterClassExW, RegisterWindowMessageW,
-    SetForegroundWindow, SetTimer, SetWindowPos, ShowWindow, TrackPopupMenu, CS_DBLCLKS,
-    HWND_TOPMOST, MF_SEPARATOR, MF_STRING, SWP_NOACTIVATE, SWP_SHOWWINDOW, SW_HIDE,
-    SW_SHOWNA, TPM_LEFTALIGN, TPM_RETURNCMD, TPM_RIGHTBUTTON, TPM_TOPALIGN, WA_INACTIVE,
-    WM_ACTIVATE, WM_CHAR, WM_COMMAND, WM_DESTROY, WM_DPICHANGED, WM_DROPFILES, WM_ERASEBKGND,
-    WM_HOTKEY, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEWHEEL,
-    WM_MOUSEMOVE, WM_RBUTTONUP, WM_TIMER, WNDCLASSEXW, WS_EX_NOREDIRECTIONBITMAP,
-    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    GetCursorPos, KillTimer, LoadCursorW, PostQuitMessage, RegisterClassExW,
+    RegisterWindowMessageW, SetCursor, SetForegroundWindow, SetTimer, SetWindowPos, ShowWindow,
+    TrackPopupMenu, CS_DBLCLKS, HTCLIENT, HWND_TOPMOST, IDC_ARROW, IDC_SIZEWE, MF_SEPARATOR,
+    MF_STRING, SWP_NOACTIVATE, SWP_SHOWWINDOW, SW_HIDE, SW_SHOWNA, TPM_LEFTALIGN, TPM_RETURNCMD,
+    TPM_RIGHTBUTTON, TPM_TOPALIGN, WA_INACTIVE, WM_ACTIVATE, WM_CHAR, WM_COMMAND, WM_DESTROY,
+    WM_DPICHANGED, WM_DROPFILES, WM_ERASEBKGND, WM_HOTKEY, WM_KEYDOWN, WM_LBUTTONDBLCLK,
+    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEWHEEL, WM_MOUSEMOVE, WM_RBUTTONUP, WM_SETCURSOR,
+    WM_TIMER, WNDCLASSEXW, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 
 const TIMER_ANIM: usize = 1;
@@ -53,8 +53,6 @@ const CTX_COPY_PATH: u32 = 3004;
 const CTX_RENAME: u32 = 3005;
 const CTX_DELETE: u32 = 3006;
 
-const CTX_ADD_FOLDER_TAB: u32 = 3101;
-const CTX_ADD_VIRTUAL_TAB: u32 = 3102;
 const CTX_DEL_TAB: u32 = 3103;
 const CTX_OPEN_TAB_FOLDER: u32 = 3104;
 
@@ -105,6 +103,9 @@ pub struct AppState {
     active_slider: Option<(SliderKind, UiRect)>,
     drag_candidate: Option<(usize, f32, f32)>,
     is_dragging: bool,
+    resizing_left: bool,
+    resize_start_cursor_x: i32,
+    resize_start_width: f32,
     in_modal_dialog: bool,
 
     msg_show_existing: u32,
@@ -188,6 +189,9 @@ pub fn run_app() -> windows::core::Result<()> {
             active_slider: None,
             drag_candidate: None,
             is_dragging: false,
+            resizing_left: false,
+            resize_start_cursor_x: 0,
+            resize_start_width: 390.0,
             in_modal_dialog: false,
             msg_show_existing,
         });
@@ -412,7 +416,6 @@ impl AppState {
         let state = UiFrameState {
             config: &self.config,
             items: &filtered,
-            total_items_in_tab: self.items.len(),
             settings_open: self.settings_open,
             subpath_label: subpath_label.as_deref(),
             search_query: &self.search_query,
@@ -457,9 +460,16 @@ impl AppState {
         None
     }
 
+    fn is_in_left_resize_zone(&self, x_dip: f32, y_dip: f32) -> bool {
+        let h_dip = self.win_h as f32 / self.dpi_scale.max(0.5);
+        x_dip >= SHADOW_MARGIN - 6.0
+            && x_dip <= SHADOW_MARGIN + 10.0
+            && y_dip >= SHADOW_MARGIN
+            && y_dip <= h_dip - SHADOW_MARGIN
+    }
+
     fn apply_slider_value(&mut self, kind: SliderKind, rect: UiRect, x_dip: f32) {
         let t = ((x_dip - rect.x) / rect.w.max(1.0)).clamp(0.0, 1.0);
-        let mut width_changed = false;
         match kind {
             SliderKind::Blur => self.config.glass.blur_px = (t * 40.0).round(),
             SliderKind::Refraction => self.config.glass.refraction = (t * 100.0).round() / 100.0,
@@ -467,30 +477,8 @@ impl AppState {
                 self.config.glass.chromatic_aberration = (t * 100.0).round() / 100.0
             }
             SliderKind::Radius => self.config.glass.corner_radius = (8.0 + t * 28.0).round(),
-            SliderKind::Width => {
-                let new_w = (300.0 + t * 260.0).round();
-                if (new_w - self.config.glass.panel_width).abs() >= 1.0 {
-                    self.config.glass.panel_width = new_w;
-                    width_changed = true;
-                }
-            }
         }
         self.config.glass.clamp();
-        if width_changed {
-            self.compute_dock_geometry();
-            unsafe {
-                let _ = SetWindowPos(
-                    self.hwnd,
-                    HWND_TOPMOST,
-                    self.dock_x,
-                    self.dock_y,
-                    self.win_w,
-                    self.win_h,
-                    SWP_NOACTIVATE,
-                );
-            }
-            self.capture_backdrop();
-        }
         self.render_now(0.0);
     }
 
@@ -498,6 +486,33 @@ impl AppState {
         let x_dip = x_px as f32 / self.dpi_scale;
         let y_dip = y_px as f32 / self.dpi_scale;
         self.mouse_dip = (x_dip, y_dip);
+
+        if self.resizing_left {
+            let mut pt = POINT::default();
+            unsafe {
+                let _ = GetCursorPos(&mut pt);
+            }
+            let delta_dip = (self.resize_start_cursor_x - pt.x) as f32 / self.dpi_scale;
+            let new_w = (self.resize_start_width + delta_dip).clamp(280.0, 720.0).round();
+            if (new_w - self.config.glass.panel_width).abs() >= 1.0 {
+                self.config.glass.panel_width = new_w;
+                self.compute_dock_geometry();
+                unsafe {
+                    let _ = SetWindowPos(
+                        self.hwnd,
+                        HWND_TOPMOST,
+                        self.dock_x,
+                        self.dock_y,
+                        self.win_w,
+                        self.win_h,
+                        SWP_NOACTIVATE,
+                    );
+                }
+                self.capture_backdrop();
+                self.render_now(0.0);
+            }
+            return;
+        }
 
         if let Some((kind, rect)) = self.active_slider {
             self.apply_slider_value(kind, rect, x_dip);
@@ -559,6 +574,18 @@ impl AppState {
         let y_dip = y_px as f32 / self.dpi_scale;
         self.mouse_dip = (x_dip, y_dip);
 
+        if self.is_in_left_resize_zone(x_dip, y_dip) {
+            let mut pt = POINT::default();
+            unsafe {
+                let _ = GetCursorPos(&mut pt);
+                SetCapture(self.hwnd);
+            }
+            self.resizing_left = true;
+            self.resize_start_cursor_x = pt.x;
+            self.resize_start_width = self.config.glass.panel_width;
+            return;
+        }
+
         let Some(action) = self.hit_test(x_dip, y_dip) else {
             self.search_focused = false;
             self.renaming_index = None;
@@ -611,7 +638,7 @@ impl AppState {
                 }
             }
             HitAction::AddTabMenu => {
-                self.show_add_tab_menu();
+                self.add_virtual_tab();
             }
             HitAction::FocusSearch => {
                 self.search_focused = true;
@@ -632,18 +659,6 @@ impl AppState {
             HitAction::FileAreaBackground => {
                 self.selected_index = None;
                 self.renaming_index = None;
-            }
-            HitAction::PresetHotkeyAltSpace => {
-                let hk = HotkeyConfig::default();
-                self.apply_new_hotkey(hk);
-            }
-            HitAction::PresetHotkeyF7 => {
-                let hk = HotkeyConfig {
-                    mode: HotkeyMode::Combo,
-                    modifiers: 0,
-                    vk: 0x76,
-                };
-                self.apply_new_hotkey(hk);
             }
             HitAction::PresetHotkeyDoubleCtrl => {
                 let hk = HotkeyConfig {
@@ -676,10 +691,6 @@ impl AppState {
                 self.active_slider = Some((SliderKind::Radius, r));
                 self.apply_slider_value(SliderKind::Radius, r, x_dip);
             }
-            HitAction::SliderWidth(r) => {
-                self.active_slider = Some((SliderKind::Width, r));
-                self.apply_slider_value(SliderKind::Width, r, x_dip);
-            }
             HitAction::ToggleAutostart => {
                 let next = !is_autostart_enabled();
                 if let Err(e) = set_autostart_enabled(next) {
@@ -691,9 +702,6 @@ impl AppState {
                         "已关闭开机自启动"
                     });
                 }
-            }
-            HitAction::AddFolderTab => {
-                self.add_real_folder_tab();
             }
             HitAction::AddVirtualTab => {
                 self.add_virtual_tab();
@@ -723,6 +731,13 @@ impl AppState {
 
     fn handle_lbutton_up(&mut self) {
         self.drag_candidate = None;
+        if self.resizing_left {
+            self.resizing_left = false;
+            unsafe {
+                let _ = ReleaseCapture();
+            }
+            let _ = self.config.save();
+        }
         if self.active_slider.take().is_some() {
             let _ = self.config.save();
         }
@@ -908,42 +923,95 @@ impl AppState {
         }
     }
 
-    fn show_add_tab_menu(&mut self) {
-        unsafe {
-            let Ok(hmenu) = CreatePopupMenu() else {
-                return;
-            };
-            let _ = AppendMenuW(
-                hmenu,
-                MF_STRING,
-                CTX_ADD_FOLDER_TAB as usize,
-                PCWSTR(to_wide_null("添加本地文件夹标签...").as_ptr()),
-            );
-            let _ = AppendMenuW(
-                hmenu,
-                MF_STRING,
-                CTX_ADD_VIRTUAL_TAB as usize,
-                PCWSTR(to_wide_null("新建虚拟收藏标签").as_ptr()),
-            );
-            let mut pt = POINT::default();
-            let _ = GetCursorPos(&mut pt);
-            self.in_modal_dialog = true;
-            let cmd = TrackPopupMenu(
-                hmenu,
-                TPM_LEFTALIGN | TPM_TOPALIGN | TPM_RIGHTBUTTON | TPM_RETURNCMD,
-                pt.x,
-                pt.y,
-                0,
-                self.hwnd,
-                None,
-            );
-            self.in_modal_dialog = false;
-            let _ = DestroyMenu(hmenu);
+    fn add_virtual_tab(&mut self) {
+        let idx = self
+            .config
+            .tabs
+            .iter()
+            .filter(|t| matches!(t.kind, TabKind::Virtual { .. }))
+            .count()
+            + 1;
+        self.config.tabs.push(TabConfig {
+            id: format!("virtual_{idx}"),
+            name: format!("分组 {idx}"),
+            kind: TabKind::Virtual { items: Vec::new() },
+        });
+        self.config.active_tab_index = self.config.tabs.len() - 1;
+        self.subpath_stack.clear();
+        self.settings_open = false;
+        let _ = self.config.save();
+        self.reload_items();
+        self.set_toast("已新建空白分组");
+    }
 
-            match cmd.0 as u32 {
-                CTX_ADD_FOLDER_TAB => self.add_real_folder_tab(),
-                CTX_ADD_VIRTUAL_TAB => self.add_virtual_tab(),
-                _ => {}
+    fn handle_paste_clipboard(&mut self) {
+        let res = paste_from_clipboard(self.hwnd, &AppConfig::clips_dir());
+        let tab_idx = self.config.active_tab_index;
+        let subpath = self.subpath_stack.last().cloned();
+
+        match res {
+            PasteResult::ImageSaved(path) => {
+                if let Some(tab) = self.config.tabs.get_mut(tab_idx) {
+                    match &mut tab.kind {
+                        TabKind::Virtual { items } => {
+                            let s = path.to_string_lossy().to_string();
+                            if !items.iter().any(|e| e.eq_ignore_ascii_case(&s)) {
+                                items.push(s);
+                            }
+                            let _ = self.config.save();
+                        }
+                        TabKind::RealFolder { path: dir_path } => {
+                            let dest = subpath.unwrap_or_else(|| PathBuf::from(dir_path.as_str()));
+                            let _ = copy_into_folder(&path, &dest);
+                        }
+                    }
+                }
+                self.reload_items();
+                self.set_toast("已粘贴截图到盒子");
+                self.render_now(0.0);
+            }
+            PasteResult::Files(paths) => {
+                let mut added = 0usize;
+                if let Some(tab) = self.config.tabs.get_mut(tab_idx) {
+                    match &mut tab.kind {
+                        TabKind::Virtual { items } => {
+                            for p in paths {
+                                let s = p.to_string_lossy().to_string();
+                                if !items.iter().any(|e| e.eq_ignore_ascii_case(&s)) {
+                                    items.push(s);
+                                    added += 1;
+                                }
+                            }
+                            let _ = self.config.save();
+                        }
+                        TabKind::RealFolder { path: dir_path } => {
+                            let dest = subpath.unwrap_or_else(|| PathBuf::from(dir_path.as_str()));
+                            for src in paths {
+                                if copy_into_folder(&src, &dest).is_ok() {
+                                    added += 1;
+                                }
+                            }
+                        }
+                    }
+                }
+                self.reload_items();
+                self.set_toast(format!("已粘贴 {added} 项到盒子"));
+                self.render_now(0.0);
+            }
+            PasteResult::Text(text) => {
+                if self.search_focused {
+                    if let Some(line) = text.lines().next() {
+                        self.search_query.push_str(line.trim());
+                        self.scroll_offset = 0.0;
+                    }
+                } else {
+                    self.set_toast("剪贴板为文本（请复制截图或文件）");
+                }
+                self.render_now(0.0);
+            }
+            PasteResult::Empty => {
+                self.set_toast("剪贴板为空");
+                self.render_now(0.0);
             }
         }
     }
@@ -1013,52 +1081,6 @@ impl AppState {
                 _ => {}
             }
         }
-    }
-
-    fn add_real_folder_tab(&mut self) {
-        self.in_modal_dialog = true;
-        let picked = pick_folder(self.hwnd);
-        self.in_modal_dialog = false;
-        if let Some(dir) = picked {
-            let name = dir
-                .file_name()
-                .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or_else(|| dir.to_string_lossy().into_owned());
-            self.config.tabs.push(TabConfig {
-                id: format!("folder_{}", self.config.tabs.len() + 1),
-                name,
-                kind: TabKind::RealFolder {
-                    path: dir.to_string_lossy().into_owned(),
-                },
-            });
-            self.config.active_tab_index = self.config.tabs.len() - 1;
-            self.subpath_stack.clear();
-            self.settings_open = false;
-            let _ = self.config.save();
-            self.reload_items();
-            self.set_toast("已添加文件夹标签");
-        }
-    }
-
-    fn add_virtual_tab(&mut self) {
-        let idx = self
-            .config
-            .tabs
-            .iter()
-            .filter(|t| matches!(t.kind, TabKind::Virtual { .. }))
-            .count()
-            + 1;
-        self.config.tabs.push(TabConfig {
-            id: format!("virtual_{idx}"),
-            name: format!("收藏 {idx}"),
-            kind: TabKind::Virtual { items: Vec::new() },
-        });
-        self.config.active_tab_index = self.config.tabs.len() - 1;
-        self.subpath_stack.clear();
-        self.settings_open = false;
-        let _ = self.config.save();
-        self.reload_items();
-        self.set_toast("已新建虚拟收藏标签");
     }
 
     fn apply_new_hotkey(&mut self, hk: HotkeyConfig) {
@@ -1190,6 +1212,10 @@ impl AppState {
             if ctrl && vk == b'F' as u32 && !self.settings_open {
                 self.search_focused = true;
                 self.render_now(0.0);
+                return;
+            }
+            if ctrl && vk == b'V' as u32 && !self.settings_open {
+                self.handle_paste_clipboard();
                 return;
             }
 
@@ -1366,18 +1392,43 @@ unsafe extern "system" fn wnd_proc(
                 && !state.config.pinned
                 && !state.in_modal_dialog
                 && !state.is_dragging
+                && !state.resizing_left
                 && !state.recording_hotkey
             {
                 state.hide_drawer();
             }
             LRESULT(0)
         }
+        WM_SETCURSOR => {
+            if (lparam.0 & 0xFFFF) as u32 == HTCLIENT {
+                let mut pt = POINT::default();
+                let _ = GetCursorPos(&mut pt);
+                let _ = windows::Win32::Graphics::Gdi::ScreenToClient(hwnd, &mut pt);
+                let x_dip = pt.x as f32 / state.dpi_scale.max(0.5);
+                let y_dip = pt.y as f32 / state.dpi_scale.max(0.5);
+                let cursor_id = if state.resizing_left || state.is_in_left_resize_zone(x_dip, y_dip)
+                {
+                    IDC_SIZEWE
+                } else {
+                    IDC_ARROW
+                };
+                if let Ok(cur) = LoadCursorW(None, cursor_id) {
+                    SetCursor(Some(cur));
+                }
+                return LRESULT(1);
+            }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
         WM_TIMER => {
             match wparam.0 {
                 TIMER_ANIM => state.tick_animation(),
                 TIMER_HOTKEY_HEAL => state.hotkey.self_heal(),
                 TIMER_BACKDROP_REFRESH => {
-                    if state.vis == DrawerVis::Visible && !state.is_dragging && state.active_slider.is_none() {
+                    if state.vis == DrawerVis::Visible
+                        && !state.is_dragging
+                        && !state.resizing_left
+                        && state.active_slider.is_none()
+                    {
                         state.capture_backdrop();
                         state.render_now(0.0);
                     }
