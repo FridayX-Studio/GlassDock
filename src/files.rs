@@ -272,7 +272,7 @@ pub fn delete_to_recycle_bin(hwnd: HWND, path: &Path) -> bool {
         wFunc: FO_DELETE,
         pFrom: PCWSTR(from.as_ptr()),
         pTo: PCWSTR::null(),
-        fFlags: (FOF_ALLOWUNDO | FOF_NOCONFIRMATION) as u16,
+        fFlags: (FOF_ALLOWUNDO | FOF_NOCONFIRMATION).0 as u16,
         fAnyOperationsAborted: BOOL(0),
         hNameMappings: std::ptr::null_mut(),
         lpszProgressTitle: PCWSTR::null(),

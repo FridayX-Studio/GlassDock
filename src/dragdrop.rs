@@ -82,7 +82,7 @@ fn create_shell_data_object(hwnd: HWND, path: &Path) -> windows::core::Result<ID
         let data_obj = match parent_res {
             Ok(folder) => {
                 let child_arr = [pidl_child as *const _];
-                folder.GetUIObjectOf::<IDataObject>(hwnd, &child_arr, None)
+                folder.GetUIObjectOf::<HWND, IDataObject>(hwnd, &child_arr, None)
             }
             Err(e) => Err(e),
         };

@@ -552,8 +552,11 @@ impl GlassRenderer {
             ctx.PSSetShaderResources(0, Some(&[None, None]));
             ctx.OMSetRenderTargets(None, None);
 
-            // Pass 3: Direct2D + DirectWrite UI overlay
             let backbuffer: IDXGISurface = surf.swapchain.GetBuffer(0)?;
+            let d2d_ctx = surf.d2d_ctx.clone();
+            let swapchain = surf.swapchain.clone();
+
+            // Pass 3: Direct2D + DirectWrite UI overlay
             let bmp_props = D2D1_BITMAP_PROPERTIES1 {
                 pixelFormat: D2D1_PIXEL_FORMAT {
                     format: DXGI_FORMAT_B8G8R8A8_UNORM,
@@ -565,17 +568,18 @@ impl GlassRenderer {
                 colorContext: std::mem::ManuallyDrop::new(None),
             };
             let d2d_target_bmp: ID2D1Bitmap1 =
-                surf.d2d_ctx.CreateBitmapFromDxgiSurface(&backbuffer, Some(&bmp_props))?;
+                d2d_ctx.CreateBitmapFromDxgiSurface(&backbuffer, Some(&bmp_props))?;
             let target_img: ID2D1Image = d2d_target_bmp.cast()?;
-            surf.d2d_ctx.SetTarget(&target_img);
-            surf.d2d_ctx.SetDpi(96.0 * dpi_scale, 96.0 * dpi_scale);
+            d2d_ctx.SetTarget(&target_img);
+            d2d_ctx.SetDpi(96.0 * dpi_scale, 96.0 * dpi_scale);
 
-            surf.d2d_ctx.BeginDraw();
-            self.draw_ui(&surf.d2d_ctx.clone(), w_dip, h_dip, state, icon_cache, is_dark)?;
-            surf.d2d_ctx.EndDraw(None, None)?;
-            surf.d2d_ctx.SetTarget(None);
+            let rt: ID2D1RenderTarget = d2d_ctx.cast()?;
+            d2d_ctx.BeginDraw();
+            self.draw_ui(&rt, w_dip, h_dip, state, icon_cache, is_dark)?;
+            d2d_ctx.EndDraw(None, None)?;
+            d2d_ctx.SetTarget(None);
 
-            let _ = surf.swapchain.Present(1, DXGI_PRESENT(0));
+            let _ = swapchain.Present(1, DXGI_PRESENT(0));
         }
 
         Ok(())
@@ -583,7 +587,7 @@ impl GlassRenderer {
 
     unsafe fn draw_ui(
         &mut self,
-        ctx: &ID2D1DeviceContext,
+        ctx: &ID2D1RenderTarget,
         w_dip: f32,
         h_dip: f32,
         state: &UiFrameState<'_>,
@@ -946,8 +950,6 @@ impl GlassRenderer {
         };
         self.content_rect = content_rect;
 
-        let rt: ID2D1RenderTarget = ctx.cast()?;
-
         // Clip file list/grid to content_rect
         ctx.PushAxisAlignedClip(&content_rect.to_d2d(), windows::Win32::Graphics::Direct2D::D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
 
@@ -1029,7 +1031,7 @@ impl GlassRenderer {
                             h: icon_sz,
                         };
                         if let Some(bmp) =
-                            icon_cache.get_bitmap(&rt, &item.path, item.is_dir, item.exists)
+                            icon_cache.get_bitmap(ctx, &item.path, item.is_dir, item.exists)
                         {
                             ctx.DrawBitmap(
                                 &bmp,
@@ -1122,7 +1124,7 @@ impl GlassRenderer {
                             h: icon_sz,
                         };
                         if let Some(bmp) =
-                            icon_cache.get_bitmap(&rt, &item.path, item.is_dir, item.exists)
+                            icon_cache.get_bitmap(ctx, &item.path, item.is_dir, item.exists)
                         {
                             ctx.DrawBitmap(
                                 &bmp,
@@ -1234,7 +1236,7 @@ impl GlassRenderer {
     #[allow(clippy::too_many_arguments)]
     unsafe fn draw_settings_view(
         &mut self,
-        ctx: &ID2D1DeviceContext,
+        ctx: &ID2D1RenderTarget,
         x: f32,
         mut y: f32,
         w: f32,
@@ -1712,7 +1714,7 @@ fn rgba(r: f32, g: f32, b: f32, a: f32) -> D2D1_COLOR_F {
 }
 
 unsafe fn fill_round(
-    ctx: &ID2D1DeviceContext,
+    ctx: &ID2D1RenderTarget,
     rect: UiRect,
     radius: f32,
     fill: &ID2D1SolidColorBrush,
@@ -1730,7 +1732,7 @@ unsafe fn fill_round(
 }
 
 unsafe fn draw_text_single(
-    ctx: &ID2D1DeviceContext,
+    ctx: &ID2D1RenderTarget,
     fmt: &IDWriteTextFormat,
     text: &str,
     rect: UiRect,
@@ -1748,7 +1750,7 @@ unsafe fn draw_text_single(
 }
 
 unsafe fn draw_text_centered(
-    ctx: &ID2D1DeviceContext,
+    ctx: &ID2D1RenderTarget,
     fmt: &IDWriteTextFormat,
     text: &str,
     rect: UiRect,
@@ -1761,7 +1763,7 @@ unsafe fn draw_text_centered(
 }
 
 unsafe fn draw_text_right(
-    ctx: &ID2D1DeviceContext,
+    ctx: &ID2D1RenderTarget,
     fmt: &IDWriteTextFormat,
     text: &str,
     rect: UiRect,
@@ -1773,7 +1775,7 @@ unsafe fn draw_text_right(
 }
 
 unsafe fn draw_text_wrapped_center(
-    ctx: &ID2D1DeviceContext,
+    ctx: &ID2D1RenderTarget,
     fmt: &IDWriteTextFormat,
     text: &str,
     rect: UiRect,
@@ -1782,7 +1784,7 @@ unsafe fn draw_text_wrapped_center(
     draw_text_single(ctx, fmt, text, rect, brush);
 }
 
-unsafe fn draw_back_arrow(ctx: &ID2D1DeviceContext, r: UiRect, b: &ID2D1SolidColorBrush) {
+unsafe fn draw_back_arrow(ctx: &ID2D1RenderTarget, r: UiRect, b: &ID2D1SolidColorBrush) {
     let cx = r.x + r.w * 0.5;
     let cy = r.y + r.h * 0.5;
     ctx.DrawLine(
@@ -1808,7 +1810,7 @@ unsafe fn draw_back_arrow(ctx: &ID2D1DeviceContext, r: UiRect, b: &ID2D1SolidCol
     );
 }
 
-unsafe fn draw_pin_icon(ctx: &ID2D1DeviceContext, r: UiRect, b: &ID2D1SolidColorBrush) {
+unsafe fn draw_pin_icon(ctx: &ID2D1RenderTarget, r: UiRect, b: &ID2D1SolidColorBrush) {
     let cx = r.x + r.w * 0.5;
     let cy = r.y + r.h * 0.5;
     ctx.DrawLine(
@@ -1849,7 +1851,7 @@ unsafe fn draw_pin_icon(ctx: &ID2D1DeviceContext, r: UiRect, b: &ID2D1SolidColor
 }
 
 unsafe fn draw_view_icon(
-    ctx: &ID2D1DeviceContext,
+    ctx: &ID2D1RenderTarget,
     r: UiRect,
     mode: ViewMode,
     b: &ID2D1SolidColorBrush,
@@ -1883,7 +1885,7 @@ unsafe fn draw_view_icon(
     }
 }
 
-unsafe fn draw_gear_icon(ctx: &ID2D1DeviceContext, r: UiRect, b: &ID2D1SolidColorBrush) {
+unsafe fn draw_gear_icon(ctx: &ID2D1RenderTarget, r: UiRect, b: &ID2D1SolidColorBrush) {
     let cx = r.x + r.w * 0.5;
     let cy = r.y + r.h * 0.5;
     let ell = windows::Win32::Graphics::Direct2D::D2D1_ELLIPSE {
@@ -1912,7 +1914,7 @@ unsafe fn draw_gear_icon(ctx: &ID2D1DeviceContext, r: UiRect, b: &ID2D1SolidColo
     }
 }
 
-unsafe fn draw_search_icon(ctx: &ID2D1DeviceContext, r: UiRect, b: &ID2D1SolidColorBrush) {
+unsafe fn draw_search_icon(ctx: &ID2D1RenderTarget, r: UiRect, b: &ID2D1SolidColorBrush) {
     let cx = r.x + r.w * 0.42;
     let cy = r.y + r.h * 0.42;
     let ell = windows::Win32::Graphics::Direct2D::D2D1_ELLIPSE {
