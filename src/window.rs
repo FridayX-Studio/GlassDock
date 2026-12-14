@@ -13,16 +13,21 @@ use crate::hotkey::{HotkeyManager, HOTKEY_ID, WM_APP_TOGGLE_PANEL};
 use crate::icons::IconCache;
 use crate::renderer::{GlassRenderer, HitAction, SliderKind, UiFrameState, UiRect, SHADOW_MARGIN};
 use crate::tray::{
-    TrayIcon, MENU_AUTOSTART, MENU_EXIT, MENU_SETTINGS, MENU_TOGGLE, WM_APP_TRAY,
+    TrayIcon, MENU_AUTOSTART, MENU_EXIT, MENU_OPEN_CLIPS, MENU_SETTINGS, MENU_TOGGLE, WM_APP_TRAY,
 };
 use std::path::PathBuf;
 use std::time::Instant;
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
+use windows::Win32::Graphics::Dwm::{
+    DwmSetWindowAttribute, DWMWA_BORDER_COLOR, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND,
+};
 use windows::Win32::Graphics::Gdi::{
     GetMonitorInfoW, MonitorFromPoint, MONITORINFO, MONITOR_DEFAULTTONEAREST,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::ProcessStatus::K32EmptyWorkingSet;
+use windows::Win32::System::Threading::GetCurrentProcess;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyState, ReleaseCapture, SetCapture, MOD_ALT, MOD_CONTROL, MOD_SHIFT, MOD_WIN, VK_BACK,
@@ -45,6 +50,7 @@ const TIMER_ANIM: usize = 1;
 const TIMER_HOTKEY_HEAL: usize = 2;
 const TIMER_BACKDROP_REFRESH: usize = 3;
 const TIMER_TOAST: usize = 4;
+const TIMER_TRIM_MEM: usize = 5;
 
 const CTX_OPEN: u32 = 3001;
 const CTX_REVEAL: u32 = 3002;
@@ -55,6 +61,7 @@ const CTX_DELETE: u32 = 3006;
 
 const CTX_DEL_TAB: u32 = 3103;
 const CTX_OPEN_TAB_FOLDER: u32 = 3104;
+const CTX_RENAME_TAB: u32 = 3105;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum DrawerVis {
@@ -69,7 +76,7 @@ pub struct AppState {
     config: AppConfig,
     hotkey: HotkeyManager,
     _tray: TrayIcon,
-    renderer: GlassRenderer,
+    renderer: Option<GlassRenderer>,
     icon_cache: IconCache,
 
     vis: DrawerVis,
@@ -96,6 +103,7 @@ pub struct AppState {
     settings_open: bool,
     recording_hotkey: bool,
     renaming_index: Option<usize>,
+    renaming_tab: Option<usize>,
     rename_buffer: String,
     status_toast: Option<String>,
 
@@ -147,19 +155,34 @@ pub fn run_app() -> windows::core::Result<()> {
         let _ = enable_exclude_from_capture(hwnd);
         DragAcceptFiles(hwnd, true);
 
+        // Disable Windows 11 default DWM corner rounding & border outline (glass shader draws our own)
+        let corner = DWMWCP_DONOTROUND;
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_WINDOW_CORNER_PREFERENCE,
+            &corner as *const _ as *const std::ffi::c_void,
+            std::mem::size_of_val(&corner) as u32,
+        );
+        let no_border: u32 = 0xFFFF_FFFE; // DWMWA_COLOR_NONE
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_BORDER_COLOR,
+            &no_border as *const u32 as *const std::ffi::c_void,
+            std::mem::size_of::<u32>() as u32,
+        );
+
         let config = AppConfig::load();
         let mut hotkey = HotkeyManager::new(hwnd);
         let _ = hotkey.apply(&config.hotkey);
 
         let tray = TrayIcon::new(hwnd);
-        let renderer = GlassRenderer::new(hwnd)?;
 
         let mut state = Box::new(AppState {
             hwnd,
             config,
             hotkey,
             _tray: tray,
-            renderer,
+            renderer: None,
             icon_cache: IconCache::new(),
             vis: DrawerVis::Hidden,
             anim_start: Instant::now(),
@@ -183,6 +206,7 @@ pub fn run_app() -> windows::core::Result<()> {
             settings_open: false,
             recording_hotkey: false,
             renaming_index: None,
+            renaming_tab: None,
             rename_buffer: String::new(),
             status_toast: None,
             mouse_dip: (0.0, 0.0),
@@ -207,6 +231,7 @@ pub fn run_app() -> windows::core::Result<()> {
 
         // Hotkey self-healing watchdog every 5s
         let _ = SetTimer(hwnd, TIMER_HOTKEY_HEAL, 5000, None);
+        trim_working_set();
 
         let mut msg = windows::Win32::UI::WindowsAndMessaging::MSG::default();
         while windows::Win32::UI::WindowsAndMessaging::GetMessageW(&mut msg, None, 0, 0).into() {
@@ -260,9 +285,19 @@ impl AppState {
         self.scroll_offset = 0.0;
     }
 
+    fn ensure_renderer(&mut self) {
+        if self.renderer.is_none() {
+            if let Ok(r) = GlassRenderer::new(self.hwnd) {
+                self.renderer = Some(r);
+            }
+        }
+    }
+
     fn capture_backdrop(&mut self) {
         if let Some(cap) = capture_screen_rect(self.dock_x, self.dock_y, self.win_w, self.win_h) {
-            let _ = self.renderer.set_backdrop(&cap);
+            if let Some(ref mut r) = self.renderer {
+                let _ = r.set_backdrop(&cap);
+            }
         }
     }
 
@@ -270,6 +305,7 @@ impl AppState {
         self.settings_open = open_settings;
         self.recording_hotkey = false;
         self.renaming_index = None;
+        self.renaming_tab = None;
 
         if self.vis == DrawerVis::Visible || self.vis == DrawerVis::SlidingIn {
             unsafe {
@@ -279,6 +315,10 @@ impl AppState {
             return;
         }
 
+        unsafe {
+            let _ = KillTimer(self.hwnd, TIMER_TRIM_MEM);
+        }
+        self.ensure_renderer();
         self.compute_dock_geometry();
         self.reload_items();
         self.capture_backdrop();
@@ -313,6 +353,7 @@ impl AppState {
         }
         self.recording_hotkey = false;
         self.renaming_index = None;
+        self.renaming_tab = None;
         self.search_focused = false;
         self.active_slider = None;
 
@@ -340,8 +381,12 @@ impl AppState {
             let _ = KillTimer(self.hwnd, TIMER_ANIM);
             let _ = KillTimer(self.hwnd, TIMER_BACKDROP_REFRESH);
             let _ = ShowWindow(self.hwnd, SW_HIDE);
+            let _ = SetTimer(self.hwnd, TIMER_TRIM_MEM, 500, None);
         }
-        self.renderer.suspend_gpu(&mut self.icon_cache);
+        if let Some(ref mut r) = self.renderer {
+            r.suspend_gpu(&mut self.icon_cache);
+        }
+        trim_working_set();
     }
 
     fn tick_animation(&mut self) {
@@ -407,6 +452,9 @@ impl AppState {
         if self.vis == DrawerVis::Hidden {
             return;
         }
+        let Some(ref mut renderer) = self.renderer else {
+            return;
+        };
         let filtered = filter_items(&self.items, &self.search_query);
         let subpath_label = self
             .subpath_stack
@@ -421,12 +469,13 @@ impl AppState {
             search_query: &self.search_query,
             search_focused: self.search_focused,
             scroll_offset: self.scroll_offset,
-            max_scroll: self.renderer.last_max_scroll,
+            max_scroll: renderer.last_max_scroll,
             selected_index: self.selected_index,
             hovered_index: self.hovered_index,
             hovered_tab: self.hovered_tab,
             hovered_header_btn: self.hovered_header_btn,
             renaming_index: self.renaming_index,
+            renaming_tab: self.renaming_tab,
             rename_buffer: &self.rename_buffer,
             recording_hotkey: self.recording_hotkey,
             hotkey_error: self.hotkey.last_error(),
@@ -434,14 +483,14 @@ impl AppState {
             mouse_dip: self.mouse_dip,
             slide_offset_px,
         };
-        let _ = self.renderer.render(
+        let _ = renderer.render(
             self.win_w as u32,
             self.win_h as u32,
             self.dpi_scale,
             &state,
             &mut self.icon_cache,
         );
-        self.scroll_offset = self.scroll_offset.clamp(0.0, self.renderer.last_max_scroll);
+        self.scroll_offset = self.scroll_offset.clamp(0.0, renderer.last_max_scroll);
     }
 
     fn set_toast(&mut self, msg: impl Into<String>) {
@@ -452,7 +501,8 @@ impl AppState {
     }
 
     fn hit_test(&self, x_dip: f32, y_dip: f32) -> Option<HitAction> {
-        for hb in &self.renderer.hit_boxes {
+        let renderer = self.renderer.as_ref()?;
+        for hb in &renderer.hit_boxes {
             if hb.rect.contains(x_dip, y_dip) {
                 return Some(hb.action.clone());
             }
@@ -589,12 +639,16 @@ impl AppState {
         let Some(action) = self.hit_test(x_dip, y_dip) else {
             self.search_focused = false;
             self.renaming_index = None;
+            self.renaming_tab = None;
             self.render_now(0.0);
             return;
         };
 
         if !matches!(action, HitAction::FocusSearch | HitAction::ClearSearch) {
             self.search_focused = false;
+        }
+        if !matches!(action, HitAction::SelectTab(_)) {
+            self.renaming_tab = None;
         }
 
         match action {
@@ -628,7 +682,8 @@ impl AppState {
                 self.renaming_index = None;
             }
             HitAction::SelectTab(i) => {
-                if i < self.config.tabs.len() {
+                if i < self.config.tabs.len() && self.renaming_tab != Some(i) {
+                    self.renaming_tab = None;
                     self.config.active_tab_index = i;
                     self.subpath_stack.clear();
                     self.search_query.clear();
@@ -659,6 +714,22 @@ impl AppState {
             HitAction::FileAreaBackground => {
                 self.selected_index = None;
                 self.renaming_index = None;
+            }
+            HitAction::OpenClipsDir => {
+                let dir = AppConfig::clips_dir();
+                let _ = std::fs::create_dir_all(&dir);
+                open_item(self.hwnd, &dir);
+            }
+            HitAction::ClearCurrentTab => {
+                let tab_idx = self.config.active_tab_index;
+                if let Some(tab) = self.config.tabs.get_mut(tab_idx) {
+                    if let TabKind::Virtual { items } = &mut tab.kind {
+                        items.clear();
+                        let _ = self.config.save();
+                        self.reload_items();
+                        self.set_toast("已清空当前分组");
+                    }
+                }
             }
             HitAction::PresetHotkeyDoubleCtrl => {
                 let hk = HotkeyConfig {
@@ -746,8 +817,19 @@ impl AppState {
     fn handle_lbutton_dblclk(&mut self, x_px: i32, y_px: i32) {
         let x_dip = x_px as f32 / self.dpi_scale;
         let y_dip = y_px as f32 / self.dpi_scale;
-        if let Some(HitAction::FileItem(idx)) = self.hit_test(x_dip, y_dip) {
-            self.activate_item(idx);
+        match self.hit_test(x_dip, y_dip) {
+            Some(HitAction::FileItem(idx)) => {
+                self.activate_item(idx);
+            }
+            Some(HitAction::SelectTab(idx)) => {
+                if let Some(tab) = self.config.tabs.get(idx) {
+                    self.renaming_tab = Some(idx);
+                    self.renaming_index = None;
+                    self.rename_buffer = tab.name.clone();
+                    self.render_now(0.0);
+                }
+            }
+            _ => {}
         }
     }
 
@@ -1033,12 +1115,18 @@ impl AppState {
                     PCWSTR(to_wide_null("在资源管理器中打开目录").as_ptr()),
                 );
             }
+            let _ = AppendMenuW(
+                hmenu,
+                MF_STRING,
+                CTX_RENAME_TAB as usize,
+                PCWSTR(to_wide_null("重命名分组").as_ptr()),
+            );
             if self.config.tabs.len() > 1 {
                 let _ = AppendMenuW(
                     hmenu,
                     MF_STRING,
                     CTX_DEL_TAB as usize,
-                    PCWSTR(to_wide_null("删除此标签").as_ptr()),
+                    PCWSTR(to_wide_null("删除此分组").as_ptr()),
                 );
             }
             let mut pt = POINT::default();
@@ -1064,6 +1152,14 @@ impl AppState {
                     }) = self.config.tabs.get(tab_idx)
                     {
                         open_item(self.hwnd, std::path::Path::new(path));
+                    }
+                }
+                CTX_RENAME_TAB => {
+                    if let Some(tab) = self.config.tabs.get(tab_idx) {
+                        self.renaming_tab = Some(tab_idx);
+                        self.renaming_index = None;
+                        self.rename_buffer = tab.name.clone();
+                        self.render_now(0.0);
                     }
                 }
                 CTX_DEL_TAB => {
@@ -1138,8 +1234,12 @@ impl AppState {
             let _ = self.config.save();
             self.render_now(0.0);
         } else if !self.settings_open {
-            self.scroll_offset = (self.scroll_offset - steps * 46.0)
-                .clamp(0.0, self.renderer.last_max_scroll);
+            let max_s = self
+                .renderer
+                .as_ref()
+                .map(|r| r.last_max_scroll)
+                .unwrap_or(0.0);
+            self.scroll_offset = (self.scroll_offset - steps * 46.0).clamp(0.0, max_s);
             self.render_now(0.0);
         }
     }
@@ -1190,14 +1290,19 @@ impl AppState {
                 return;
             }
 
-            if self.renaming_index.is_some() {
+            if self.renaming_index.is_some() || self.renaming_tab.is_some() {
                 match vk as u16 {
                     x if x == VK_ESCAPE.0 => {
                         self.renaming_index = None;
+                        self.renaming_tab = None;
                         self.render_now(0.0);
                     }
                     x if x == VK_RETURN.0 => {
-                        self.commit_rename();
+                        if self.renaming_tab.is_some() {
+                            self.commit_tab_rename();
+                        } else {
+                            self.commit_rename();
+                        }
                     }
                     x if x == VK_BACK.0 => {
                         self.rename_buffer.pop();
@@ -1289,7 +1394,7 @@ impl AppState {
         if c.is_control() {
             return;
         }
-        if self.renaming_index.is_some() {
+        if self.renaming_index.is_some() || self.renaming_tab.is_some() {
             self.rename_buffer.push(c);
             self.render_now(0.0);
             return;
@@ -1300,6 +1405,21 @@ impl AppState {
             self.scroll_offset = 0.0;
             self.render_now(0.0);
         }
+    }
+
+    fn commit_tab_rename(&mut self) {
+        let Some(idx) = self.renaming_tab.take() else {
+            return;
+        };
+        let trimmed = self.rename_buffer.trim().to_string();
+        if !trimmed.is_empty() {
+            if let Some(tab) = self.config.tabs.get_mut(idx) {
+                tab.name = trimmed;
+                let _ = self.config.save();
+                self.set_toast("分组已重命名");
+            }
+        }
+        self.render_now(0.0);
     }
 
     fn commit_rename(&mut self) {
@@ -1370,6 +1490,11 @@ unsafe extern "system" fn wnd_proc(
             let cmd = wparam.0 & 0xFFFF;
             match cmd {
                 MENU_TOGGLE => state.toggle_drawer(),
+                MENU_OPEN_CLIPS => {
+                    let dir = AppConfig::clips_dir();
+                    let _ = std::fs::create_dir_all(&dir);
+                    open_item(hwnd, &dir);
+                }
                 MENU_SETTINGS => state.show_drawer(true),
                 MENU_AUTOSTART => {
                     let next = !is_autostart_enabled();
@@ -1438,6 +1563,12 @@ unsafe extern "system" fn wnd_proc(
                     state.status_toast = None;
                     if state.vis == DrawerVis::Visible {
                         state.render_now(0.0);
+                    }
+                }
+                TIMER_TRIM_MEM => {
+                    let _ = KillTimer(hwnd, TIMER_TRIM_MEM);
+                    if state.vis == DrawerVis::Hidden {
+                        trim_working_set();
                     }
                 }
                 _ => {}
@@ -1511,5 +1642,11 @@ unsafe extern "system" fn wnd_proc(
             LRESULT(0)
         }
         _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+}
+
+fn trim_working_set() {
+    unsafe {
+        let _ = K32EmptyWorkingSet(GetCurrentProcess());
     }
 }

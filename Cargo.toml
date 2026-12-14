@@ -1,6 +1,6 @@
 [package]
 name = "GlassDock"
-version = "0.1.0"
+version = "0.3.0"
 edition = "2021"
 authors = ["GlassDock Contributors"]
 description = "Ultra-lightweight Windows right-edge Liquid Glass file box with global hotkey summon"
@@ -25,6 +25,7 @@ features = [
     "Win32_System_LibraryLoader",
     "Win32_System_Memory",
     "Win32_System_Ole",
+    "Win32_System_ProcessStatus",
     "Win32_System_Registry",
     "Win32_System_SystemInformation",
     "Win32_System_SystemServices",
@@ -48,6 +49,9 @@ features = [
     "Win32_Graphics_Dxgi_Common",
     "Win32_Graphics_Gdi",
 ]
+
+[build-dependencies]
+winresource = "0.1"
 
 [profile.release]
 opt-level = "z"

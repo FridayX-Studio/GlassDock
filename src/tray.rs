@@ -1,16 +1,18 @@
 use crate::config::{is_autostart_enabled, to_wide_null};
+use std::io::Cursor;
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{HWND, POINT};
 use windows::Win32::Graphics::Gdi::{
-    CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject, GetDC, ReleaseDC,
+    CreateBitmap, CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject, GetDC,
+    ReleaseDC,
 };
 use windows::Win32::UI::Shell::{
     Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreateIconIndirect, CreatePopupMenu, DestroyIcon, DestroyMenu, GetCursorPos,
-    SetForegroundWindow, TrackPopupMenu, HICON, ICONINFO, MF_CHECKED, MF_SEPARATOR, MF_STRING,
-    MF_UNCHECKED, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RIGHTBUTTON, WM_APP,
+    SetForegroundWindow, TrackPopupMenu, HICON, ICONINFO, MF_CHECKED, MF_GRAYED, MF_SEPARATOR,
+    MF_STRING, MF_UNCHECKED, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RIGHTBUTTON, WM_APP,
 };
 
 pub const WM_APP_TRAY: u32 = WM_APP + 20;
@@ -20,6 +22,9 @@ pub const MENU_TOGGLE: usize = 2001;
 pub const MENU_SETTINGS: usize = 2002;
 pub const MENU_AUTOSTART: usize = 2003;
 pub const MENU_EXIT: usize = 2004;
+pub const MENU_OPEN_CLIPS: usize = 2005;
+
+const TRAY_PNG: &[u8] = include_bytes!("../assets/tray.png");
 
 pub struct TrayIcon {
     hwnd: HWND,
@@ -29,9 +34,9 @@ pub struct TrayIcon {
 
 impl TrayIcon {
     pub fn new(hwnd: HWND) -> Self {
-        let icon = create_glass_cube_icon();
+        let icon = load_tray_hicon();
         let mut tip = [0u16; 128];
-        let tip_w = to_wide_null("GlassDock - Liquid Glass File Box");
+        let tip_w = to_wide_null("GlassDock · 液态玻璃文件盒");
         let copy_len = tip_w.len().min(127);
         tip[..copy_len].copy_from_slice(&tip_w[..copy_len]);
 
@@ -55,12 +60,17 @@ impl TrayIcon {
             let Ok(hmenu) = CreatePopupMenu() else {
                 return;
             };
-            let toggle_txt = to_wide_null("显示 / 隐藏 GlassDock");
-            let settings_txt = to_wide_null("设置");
+            let ver_txt = to_wide_null(concat!("GlassDock v", env!("CARGO_PKG_VERSION")));
+            let toggle_txt = to_wide_null("显示 / 隐藏文件盒");
+            let clips_txt = to_wide_null("打开截图保存目录");
+            let settings_txt = to_wide_null("偏好设置");
             let autostart_txt = to_wide_null("开机自启动");
             let exit_txt = to_wide_null("退出");
 
+            let _ = AppendMenuW(hmenu, MF_STRING | MF_GRAYED, 0, PCWSTR(ver_txt.as_ptr()));
+            let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, PCWSTR::null());
             let _ = AppendMenuW(hmenu, MF_STRING, MENU_TOGGLE, PCWSTR(toggle_txt.as_ptr()));
+            let _ = AppendMenuW(hmenu, MF_STRING, MENU_OPEN_CLIPS, PCWSTR(clips_txt.as_ptr()));
             let _ = AppendMenuW(hmenu, MF_STRING, MENU_SETTINGS, PCWSTR(settings_txt.as_ptr()));
             let autostart_flags = if is_autostart_enabled() {
                 MF_STRING | MF_CHECKED
@@ -107,54 +117,40 @@ impl Drop for TrayIcon {
     }
 }
 
-/// Programmatically renders a crisp 32x32 translucent Liquid Glass icon without needing external .ico assets.
-fn create_glass_cube_icon() -> HICON {
-    const SIZE: i32 = 32;
-    let mut pixels = vec![0u32; (SIZE * SIZE) as usize];
-
-    for y in 0..SIZE {
-        for x in 0..SIZE {
-            let fx = (x as f32 + 0.5) / SIZE as f32 * 2.0 - 1.0;
-            let fy = (y as f32 + 0.5) / SIZE as f32 * 2.0 - 1.0;
-            // Rounded square SDF
-            let qx = fx.abs() - 0.62;
-            let qy = fy.abs() - 0.62;
-            let dist = (qx.max(0.0).hypot(qy.max(0.0))) + qx.max(qy).min(0.0) - 0.24;
-
-            if dist <= 0.04 {
-                let aa = ((-dist + 0.04) / 0.08).clamp(0.0, 1.0);
-                // Glass gradient + bright specular rim
-                let rim = ((dist + 0.10) / 0.10).clamp(0.0, 1.0);
-                let grad = (1.0 - (fx + fy) * 0.28).clamp(0.4, 1.0);
-                let mut r = 115.0 * grad + 140.0 * rim;
-                let mut g = 195.0 * grad + 60.0 * rim;
-                let mut b = 255.0 * grad;
-                // Top-left specular highlight arc
-                if fx + fy < -0.55 && dist > -0.18 {
-                    r = (r + 80.0).min(255.0);
-                    g = (g + 80.0).min(255.0);
-                    b = (b + 80.0).min(255.0);
-                }
-                let a = (aa * 238.0) as u32;
-                let ri = r.clamp(0.0, 255.0) as u32;
-                let gi = g.clamp(0.0, 255.0) as u32;
-                let bi = b.clamp(0.0, 255.0) as u32;
-                pixels[(y * SIZE + x) as usize] = (a << 24) | (ri << 16) | (gi << 8) | bi;
-            }
-        }
+fn load_tray_hicon() -> HICON {
+    if let Some((w, h, pixels)) = decode_png_argb32(TRAY_PNG) {
+        return create_hicon_from_argb32(w as i32, h as i32, &pixels);
     }
+    create_fallback_icon()
+}
 
+fn decode_png_argb32(bytes: &[u8]) -> Option<(u32, u32, Vec<u32>)> {
+    let mut decoder = png::Decoder::new(Cursor::new(bytes));
+    decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::ALPHA);
+    let mut reader = decoder.read_info().ok()?;
+    let mut buf = vec![0; reader.output_buffer_size()];
+    let info = reader.next_frame(&mut buf).ok()?;
+    let raw = &buf[..info.buffer_size()];
+    let mut pixels = Vec::with_capacity((info.width * info.height) as usize);
+    for px in raw.chunks_exact(4) {
+        let (r, g, b, a) = (px[0] as u32, px[1] as u32, px[2] as u32, px[3] as u32);
+        pixels.push((a << 24) | (r << 16) | (g << 8) | b);
+    }
+    Some((info.width, info.height, pixels))
+}
+
+fn create_hicon_from_argb32(w: i32, h: i32, pixels: &[u32]) -> HICON {
     unsafe {
         let hdc_screen = GetDC(None);
         let hdc_mem = CreateCompatibleDC(hdc_screen);
-        let hbm_color = windows::Win32::Graphics::Gdi::CreateBitmap(
-            SIZE,
-            SIZE,
+        let hbm_color = CreateBitmap(
+            w,
+            h,
             1,
             32,
             Some(pixels.as_ptr() as *const std::ffi::c_void),
         );
-        let hbm_mask = CreateCompatibleBitmap(hdc_screen, SIZE, SIZE);
+        let hbm_mask = CreateCompatibleBitmap(hdc_screen, w, h);
         let info = ICONINFO {
             fIcon: true.into(),
             xHotspot: 0,
@@ -169,4 +165,10 @@ fn create_glass_cube_icon() -> HICON {
         ReleaseDC(None, hdc_screen);
         icon
     }
+}
+
+fn create_fallback_icon() -> HICON {
+    const SIZE: i32 = 32;
+    let pixels = vec![0xFF38BDF8u32; (SIZE * SIZE) as usize];
+    create_hicon_from_argb32(SIZE, SIZE, &pixels)
 }

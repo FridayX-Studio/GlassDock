@@ -82,11 +82,12 @@ float4 PSLiquidGlass(VSOut input) : SV_Target {
     float2 p = px - center;
     float d = sdRoundedBox(p, halfSize, radius);
 
-    // Soft outer ambient shadow outside the glass card
+    // Soft outer ambient shadow + subtle edge definition hairline outside the glass card
     if (d > 0.5) {
         float shadowDist = d;
         float shadowAlpha = exp(-shadowDist / (9.0 * uDpiScale)) * (uIsDark > 0.5 ? 0.42 : 0.24);
-        return float4(0.0, 0.0, 0.0, shadowAlpha);
+        float hairline = (1.0 - smoothstep(0.5, 2.2 * uDpiScale, d)) * (uIsDark > 0.5 ? 0.08 : 0.14);
+        return float4(0.0, 0.0, 0.0, max(shadowAlpha, hairline));
     }
 
     // Smooth anti-aliased boundary mask (1 inside, 0 outside)
@@ -150,10 +151,11 @@ float4 PSLiquidGlass(VSOut input) : SV_Target {
         : float3(1.00, 1.00, 1.00);
     glassCol += specColor * (bevelGlow * (uIsDark > 0.5 ? 0.36 : 0.55) + backBounce * 0.35);
 
-    // Mouse-following subtle specular sheen on the glass surface
+    // Top-down soft glass surface sheen + mouse-following subtle specular sheen
+    float topSheen = pow(saturate(1.0 - input.uv.y), 2.2) * (uIsDark > 0.5 ? 0.05 : 0.08);
     float mouseDist = length(px - uMouse);
     float mouseSheen = exp(-mouseDist / (190.0 * uDpiScale)) * (uIsDark > 0.5 ? 0.08 : 0.11);
-    glassCol += float3(0.92, 0.96, 1.0) * mouseSheen;
+    glassCol += float3(0.92, 0.96, 1.0) * (topSheen + mouseSheen);
 
     // Crisp 1.2px inner glass rim stroke
     float stroke = smoothstep(-2.0 * uDpiScale, -0.4 * uDpiScale, d) * (1.0 - smoothstep(-0.4 * uDpiScale, 0.4 * uDpiScale, d));

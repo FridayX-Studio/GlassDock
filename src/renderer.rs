@@ -111,6 +111,8 @@ pub enum HitAction {
     ClearSearch,
     FileItem(usize),
     FileAreaBackground,
+    OpenClipsDir,
+    ClearCurrentTab,
     // Settings actions
     PresetHotkeyDoubleCtrl,
     RecordCustomHotkey,
@@ -152,6 +154,7 @@ pub struct UiFrameState<'a> {
     pub hovered_tab: Option<usize>,
     pub hovered_header_btn: Option<usize>,
     pub renaming_index: Option<usize>,
+    pub renaming_tab: Option<usize>,
     pub rename_buffer: &'a str,
     pub recording_hotkey: bool,
     pub hotkey_error: Option<&'a str>,
@@ -407,10 +410,12 @@ impl GlassRenderer {
                 .CreateRenderTargetView(&backbuffer, None, Some(&mut backbuffer_rtv))?;
             let backbuffer_rtv = backbuffer_rtv.unwrap();
 
+            let bw = (w / 2).max(1);
+            let bh = (h / 2).max(1);
             let (blur_temp_tex, blur_temp_rtv, blur_temp_srv) =
-                create_rt_texture(&self.d3d_device, w, h)?;
+                create_rt_texture(&self.d3d_device, bw, bh)?;
             let (blur_out_tex, blur_out_rtv, blur_out_srv) =
-                create_rt_texture(&self.d3d_device, w, h)?;
+                create_rt_texture(&self.d3d_device, bw, bh)?;
 
             let d2d_ctx = self
                 .d2d_device
@@ -457,6 +462,16 @@ impl GlassRenderer {
             let surf = self.surface.as_ref().unwrap();
             let ctx = &self.d3d_ctx;
 
+            let bw = (width_px / 2).max(1);
+            let bh = (height_px / 2).max(1);
+            let vp_blur = D3D11_VIEWPORT {
+                TopLeftX: 0.0,
+                TopLeftY: 0.0,
+                Width: bw as f32,
+                Height: bh as f32,
+                MinDepth: 0.0,
+                MaxDepth: 1.0,
+            };
             let vp = D3D11_VIEWPORT {
                 TopLeftX: 0.0,
                 TopLeftY: 0.0,
@@ -465,20 +480,20 @@ impl GlassRenderer {
                 MinDepth: 0.0,
                 MaxDepth: 1.0,
             };
-            ctx.RSSetViewports(Some(&[vp]));
+            ctx.RSSetViewports(Some(&[vp_blur]));
             ctx.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
             ctx.VSSetShader(&self.vs, None);
             ctx.PSSetSamplers(0, Some(&[Some(self.sampler.clone())]));
 
-            // Pass 1: Two-stage separable Gaussian blur on backdrop texture
+            // Pass 1: Two-stage separable Gaussian blur on half-res backdrop texture (-75% VRAM/bandwidth)
             if let Some(ref raw_srv) = self.backdrop_srv {
-                let blur_scale = (state.config.glass.blur_px * dpi_scale) / 5.5;
+                let blur_scale = (state.config.glass.blur_px * dpi_scale) / 11.0;
                 // Horizontal pass: raw -> blur_temp
                 update_cb(
                     ctx,
                     &self.cb_blur,
                     &BlurParams {
-                        texel_size: [1.0 / width_px as f32, 1.0 / height_px as f32],
+                        texel_size: [1.0 / bw as f32, 1.0 / bh as f32],
                         blur_dir: [1.0, 0.0],
                         blur_scale,
                         _pad: [0.0; 3],
@@ -495,7 +510,7 @@ impl GlassRenderer {
                     ctx,
                     &self.cb_blur,
                     &BlurParams {
-                        texel_size: [1.0 / width_px as f32, 1.0 / height_px as f32],
+                        texel_size: [1.0 / bw as f32, 1.0 / bh as f32],
                         blur_dir: [0.0, 1.0],
                         blur_scale,
                         _pad: [0.0; 3],
@@ -513,7 +528,8 @@ impl GlassRenderer {
                 ctx.ClearRenderTargetView(&surf.blur_out_rtv, &clear);
             }
 
-            // Pass 2: Liquid Glass fragment shader -> swapchain backbuffer
+            // Pass 2: Liquid Glass fragment shader -> full-res swapchain backbuffer
+            ctx.RSSetViewports(Some(&[vp]));
             ctx.ClearRenderTargetView(&surf.backbuffer_rtv, &[0.0, 0.0, 0.0, 0.0]);
             ctx.OMSetRenderTargets(Some(&[Some(surf.backbuffer_rtv.clone())]), None);
 
@@ -792,7 +808,18 @@ impl GlassRenderer {
 
         let max_tab_right = pin_btn.x - 38.0;
         for (i, tab) in state.config.tabs.iter().enumerate() {
-            let label_w = measure_text_width(&self.font_small, &tab.name).clamp(36.0, 96.0);
+            let is_renaming_tab = state.renaming_tab == Some(i);
+            let display_name = if is_renaming_tab {
+                state.rename_buffer
+            } else {
+                tab.name.as_str()
+            };
+            let label_w = Self::measure_text_width_impl(
+                &self.dwrite_factory,
+                &self.font_small,
+                display_name,
+            )
+            .clamp(36.0, 110.0);
             let pill_w = label_w + 20.0;
             if tx + pill_w > max_tab_right && i > 0 {
                 break;
@@ -805,14 +832,14 @@ impl GlassRenderer {
             };
             let is_active = i == state.config.active_tab_index;
             let is_hover = state.hovered_tab == Some(i);
-            let bg = if is_active {
+            let bg = if is_active || is_renaming_tab {
                 &brush_pill_active
             } else if is_hover {
                 &brush_pill_hover
             } else {
                 &brush_pill
             };
-            let border = if is_active {
+            let border = if is_active || is_renaming_tab {
                 &brush_accent_border
             } else {
                 &brush_border
@@ -828,9 +855,13 @@ impl GlassRenderer {
             draw_text_centered(
                 ctx,
                 &self.font_small,
-                &tab.name,
+                display_name,
                 text_rect,
-                if is_active { &brush_text } else { &brush_muted },
+                if is_active || is_renaming_tab {
+                    &brush_text
+                } else {
+                    &brush_muted
+                },
             );
             self.hit_boxes.push(HitBox {
                 rect,
@@ -912,8 +943,12 @@ impl GlassRenderer {
             let text_w = if state.search_query.is_empty() {
                 0.0
             } else {
-                measure_text_width(&self.font_body, state.search_query)
-                    .min(search_text_rect.w - 2.0)
+                Self::measure_text_width_impl(
+                    &self.dwrite_factory,
+                    &self.font_body,
+                    state.search_query,
+                )
+                .min(search_text_rect.w - 2.0)
             };
             let cx = search_text_rect.x + text_w + 1.5;
             ctx.DrawLine(
@@ -951,8 +986,9 @@ impl GlassRenderer {
 
         cursor_y += 34.0 + 10.0;
 
-        // 4. File Content Area
-        let content_h = (card.y + card.h - 14.0 - cursor_y).max(60.0);
+        // 4. File Content Area (reserving sleek footer bar at bottom)
+        let footer_h = 26.0;
+        let content_h = (card.y + card.h - 14.0 - footer_h - 6.0 - cursor_y).max(60.0);
         let content_rect = UiRect {
             x: inner_x,
             y: cursor_y,
@@ -1223,11 +1259,79 @@ impl GlassRenderer {
             action: HitAction::FileAreaBackground,
         });
 
-        // Subtle status toast at bottom if present
+        // 5. Sleek Minimal Footer Bar
+        let footer_y = card.y + card.h - 12.0 - footer_h;
+        let count_str = if state.items.is_empty() {
+            "空".to_string()
+        } else {
+            format!("{} 项", state.items.len())
+        };
+        draw_text_single(
+            ctx,
+            &self.font_small,
+            &count_str,
+            UiRect {
+                x: inner_x + 2.0,
+                y: footer_y,
+                w: 80.0,
+                h: footer_h,
+            },
+            &brush_muted,
+        );
+
+        let clips_btn = UiRect {
+            x: inner_x + inner_w - 66.0,
+            y: footer_y + 1.0,
+            w: 66.0,
+            h: 24.0,
+        };
+        fill_round(
+            ctx,
+            clips_btn,
+            10.0,
+            if clips_btn.contains(state.mouse_dip.0, state.mouse_dip.1) {
+                &brush_pill_hover
+            } else {
+                &brush_pill
+            },
+            Some((&brush_border, 0.8)),
+        );
+        draw_text_centered(ctx, &self.font_small, "截图目录", clips_btn, &brush_muted);
+        self.hit_boxes.push(HitBox {
+            rect: clips_btn,
+            action: HitAction::OpenClipsDir,
+        });
+
+        if !state.items.is_empty() {
+            let clear_btn = UiRect {
+                x: clips_btn.x - 52.0,
+                y: footer_y + 1.0,
+                w: 46.0,
+                h: 24.0,
+            };
+            fill_round(
+                ctx,
+                clear_btn,
+                10.0,
+                if clear_btn.contains(state.mouse_dip.0, state.mouse_dip.1) {
+                    &brush_pill_hover
+                } else {
+                    &brush_pill
+                },
+                Some((&brush_border, 0.8)),
+            );
+            draw_text_centered(ctx, &self.font_small, "清空", clear_btn, &brush_muted);
+            self.hit_boxes.push(HitBox {
+                rect: clear_btn,
+                action: HitAction::ClearCurrentTab,
+            });
+        }
+
+        // Subtle status toast above footer if present
         if let Some(toast) = state.status_toast {
             let toast_rect = UiRect {
                 x: inner_x + 16.0,
-                y: card.y + card.h - 42.0,
+                y: footer_y - 34.0,
                 w: inner_w - 32.0,
                 h: 28.0,
             };
@@ -1640,15 +1744,6 @@ impl GlassRenderer {
         }
         (text.len() as f32) * 7.5
     }
-}
-
-fn measure_text_width(fmt: &IDWriteTextFormat, text: &str) -> f32 {
-    unsafe {
-        if let Ok(factory) = DWriteCreateFactory::<IDWriteFactory>(DWRITE_FACTORY_TYPE_SHARED) {
-            return GlassRenderer::measure_text_width_impl(&factory, fmt, text);
-        }
-    }
-    (text.len() as f32) * 8.0
 }
 
 struct Palette {
