@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 use std::ffi::OsString;
-use std::os::windows::ffi::{OsStrExt, OsStringExt};
+use std::os::windows::ffi::OsStrExt;
 use std::path::PathBuf;
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::ERROR_SUCCESS;

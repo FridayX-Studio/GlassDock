@@ -1413,7 +1413,7 @@ unsafe extern "system" fn wnd_proc(
                     IDC_ARROW
                 };
                 if let Ok(cur) = LoadCursorW(None, cursor_id) {
-                    SetCursor(Some(cur));
+                    let _ = SetCursor(cur);
                 }
                 return LRESULT(1);
             }
