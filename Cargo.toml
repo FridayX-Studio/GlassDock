@@ -15,6 +15,7 @@ windows-core = "0.58"
 version = "0.58"
 features = [
     "implement",
+    "Foundation_Numerics",
     "Win32_Foundation",
     "Win32_Security",
     "Win32_System_Com",
