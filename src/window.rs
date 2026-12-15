@@ -1,7 +1,7 @@
 use crate::backdrop::{capture_screen_rect, enable_exclude_from_capture};
 use crate::config::{
-    is_autostart_enabled, set_autostart_enabled, to_wide_null, AppConfig, GlassConfig,
-    HotkeyConfig, HotkeyMode, TabConfig, TabKind, ViewMode,
+    is_autostart_enabled, set_autostart_enabled, to_wide_null, AppConfig, HotkeyConfig,
+    HotkeyMode, TabConfig, TabKind, ViewMode, MAX_PANEL_WIDTH, MIN_PANEL_HEIGHT, MIN_PANEL_WIDTH,
 };
 use crate::dragdrop::{extract_dropped_files, start_file_drag_out};
 use crate::files::{
@@ -18,7 +18,7 @@ use crate::tray::{
 use std::path::PathBuf;
 use std::time::Instant;
 use windows::core::PCWSTR;
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{
     DwmSetWindowAttribute, DWMWA_BORDER_COLOR, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND,
 };
@@ -28,7 +28,7 @@ use windows::Win32::Graphics::Gdi::{
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::ProcessStatus::K32EmptyWorkingSet;
 use windows::Win32::System::Threading::GetCurrentProcess;
-use windows::Win32::UI::HiDpi::GetDpiForWindow;
+use windows::Win32::UI::HiDpi::{GetDpiForMonitor, GetDpiForWindow, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyState, ReleaseCapture, SetCapture, MOD_ALT, MOD_CONTROL, MOD_SHIFT, MOD_WIN, VK_BACK,
     VK_CONTROL, VK_DELETE, VK_ESCAPE, VK_F2, VK_LWIN, VK_MENU, VK_RETURN, VK_RWIN, VK_SHIFT,
@@ -38,12 +38,13 @@ use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
     GetCursorPos, KillTimer, LoadCursorW, PostQuitMessage, RegisterClassExW,
     RegisterWindowMessageW, SetCursor, SetForegroundWindow, SetTimer, SetWindowPos, ShowWindow,
-    TrackPopupMenu, CS_DBLCLKS, HTCLIENT, HWND_TOPMOST, IDC_ARROW, IDC_SIZEWE, MF_SEPARATOR,
-    MF_STRING, SWP_NOACTIVATE, SWP_SHOWWINDOW, SW_HIDE, SW_SHOWNA, TPM_LEFTALIGN, TPM_RETURNCMD,
-    TPM_RIGHTBUTTON, TPM_TOPALIGN, WA_INACTIVE, WM_ACTIVATE, WM_CHAR, WM_COMMAND, WM_DESTROY,
-    WM_DPICHANGED, WM_DROPFILES, WM_ERASEBKGND, WM_HOTKEY, WM_KEYDOWN, WM_LBUTTONDBLCLK,
-    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEWHEEL, WM_MOUSEMOVE, WM_RBUTTONUP, WM_SETCURSOR,
-    WM_TIMER, WNDCLASSEXW, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    TrackPopupMenu, CS_DBLCLKS, HTCLIENT, HWND_TOPMOST, IDC_ARROW, IDC_SIZENESW, IDC_SIZENS,
+    IDC_SIZENWSE, IDC_SIZEWE, MF_SEPARATOR, MF_STRING, SWP_NOACTIVATE, SWP_SHOWWINDOW, SW_HIDE,
+    SW_SHOWNA, TPM_LEFTALIGN, TPM_RETURNCMD, TPM_RIGHTBUTTON, TPM_TOPALIGN, WA_INACTIVE,
+    WM_ACTIVATE, WM_CAPTURECHANGED, WM_CHAR, WM_COMMAND, WM_DESTROY, WM_DPICHANGED, WM_DROPFILES,
+    WM_ERASEBKGND, WM_HOTKEY, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP,
+    WM_MOUSEWHEEL, WM_MOUSEMOVE, WM_RBUTTONUP, WM_SETCURSOR, WM_TIMER, WNDCLASSEXW,
+    WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 
 const TIMER_ANIM: usize = 1;
@@ -71,6 +72,15 @@ enum DrawerVis {
     SlidingOut,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ResizeEdge {
+    Left,
+    Top,
+    Bottom,
+    TopLeft,
+    BottomLeft,
+}
+
 pub struct AppState {
     hwnd: HWND,
     config: AppConfig,
@@ -89,12 +99,14 @@ pub struct AppState {
     win_h: i32,
     screen_right: i32,
     dpi_scale: f32,
+    current_work: RECT,
 
     items: Vec<FileItem>,
     subpath_stack: Vec<PathBuf>,
     search_query: String,
     search_focused: bool,
     scroll_offset: f32,
+    settings_scroll: f32,
     selected_index: Option<usize>,
     hovered_index: Option<usize>,
     hovered_tab: Option<usize>,
@@ -111,12 +123,17 @@ pub struct AppState {
     active_slider: Option<(SliderKind, UiRect)>,
     drag_candidate: Option<(usize, f32, f32)>,
     is_dragging: bool,
-    resizing_left: bool,
-    resize_start_cursor_x: i32,
+    active_resize: Option<ResizeEdge>,
+    resize_start_cursor: POINT,
     resize_start_width: f32,
+    resize_start_height: f32,
+    resize_start_top_offset: f32,
+    resize_work: RECT,
+    resize_dpi: f32,
     in_modal_dialog: bool,
 
     msg_show_existing: u32,
+    msg_taskbar_created: u32,
 }
 
 pub fn run_app() -> windows::core::Result<()> {
@@ -125,6 +142,8 @@ pub fn run_app() -> windows::core::Result<()> {
         let class_name = to_wide_null("GlassDockDrawerClass");
         let show_msg_name = to_wide_null("GlassDock_ShowExistingInstance");
         let msg_show_existing = RegisterWindowMessageW(PCWSTR(show_msg_name.as_ptr()));
+        let tb_msg_name = to_wide_null("TaskbarCreated");
+        let msg_taskbar_created = RegisterWindowMessageW(PCWSTR(tb_msg_name.as_ptr()));
 
         let wc = WNDCLASSEXW {
             cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
@@ -136,6 +155,19 @@ pub fn run_app() -> windows::core::Result<()> {
         };
         RegisterClassExW(&wc);
 
+        let mut config = AppConfig::load();
+        let reg_autostart = is_autostart_enabled();
+        if reg_autostart {
+            let _ = set_autostart_enabled(true);
+        }
+        if config.autostart != reg_autostart {
+            config.autostart = reg_autostart;
+            let _ = config.save();
+        }
+
+        let init_w = (config.glass.panel_width + SHADOW_MARGIN * 2.0).round() as i32;
+        let init_h = (config.glass.panel_height.unwrap_or(700.0) + SHADOW_MARGIN * 2.0).round() as i32;
+
         let title = to_wide_null("GlassDock");
         let hwnd = CreateWindowExW(
             WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOREDIRECTIONBITMAP,
@@ -144,8 +176,8 @@ pub fn run_app() -> windows::core::Result<()> {
             WS_POPUP,
             -2000,
             0,
-            420,
-            700,
+            init_w,
+            init_h,
             None,
             None,
             hinst,
@@ -171,11 +203,11 @@ pub fn run_app() -> windows::core::Result<()> {
             std::mem::size_of::<u32>() as u32,
         );
 
-        let config = AppConfig::load();
         let mut hotkey = HotkeyManager::new(hwnd);
         let _ = hotkey.apply(&config.hotkey);
 
         let tray = TrayIcon::new(hwnd);
+        let init_panel_w = config.glass.panel_width;
 
         let mut state = Box::new(AppState {
             hwnd,
@@ -190,15 +222,22 @@ pub fn run_app() -> windows::core::Result<()> {
             anim_to_x: 0,
             dock_x: 0,
             dock_y: 0,
-            win_w: 420,
-            win_h: 700,
+            win_w: init_w,
+            win_h: init_h,
             screen_right: 1920,
             dpi_scale: 1.0,
+            current_work: RECT {
+                left: 0,
+                top: 0,
+                right: 1920,
+                bottom: 1080,
+            },
             items: Vec::new(),
             subpath_stack: Vec::new(),
             search_query: String::new(),
             search_focused: false,
             scroll_offset: 0.0,
+            settings_scroll: 0.0,
             selected_index: None,
             hovered_index: None,
             hovered_tab: None,
@@ -213,11 +252,16 @@ pub fn run_app() -> windows::core::Result<()> {
             active_slider: None,
             drag_candidate: None,
             is_dragging: false,
-            resizing_left: false,
-            resize_start_cursor_x: 0,
-            resize_start_width: 390.0,
+            active_resize: None,
+            resize_start_cursor: POINT::default(),
+            resize_start_width: init_panel_w,
+            resize_start_height: 680.0,
+            resize_start_top_offset: 0.0,
+            resize_work: RECT::default(),
+            resize_dpi: 1.0,
             in_modal_dialog: false,
             msg_show_existing,
+            msg_taskbar_created,
         });
 
         state.reload_items();
@@ -246,7 +290,7 @@ pub fn run_app() -> windows::core::Result<()> {
 }
 
 impl AppState {
-    fn compute_dock_geometry(&mut self) {
+    fn monitor_work_and_dpi_at_cursor(&self) -> (RECT, f32) {
         unsafe {
             let mut pt = POINT::default();
             let _ = GetCursorPos(&mut pt);
@@ -256,21 +300,64 @@ impl AppState {
                 ..Default::default()
             };
             let _ = GetMonitorInfoW(hmon, &mut mi);
-            let work = mi.rcWork;
-
-            let dpi = GetDpiForWindow(self.hwnd);
-            self.dpi_scale = if dpi == 0 { 1.0 } else { dpi as f32 / 96.0 };
-
-            let card_w_px = (self.config.glass.panel_width * self.dpi_scale).round() as i32;
-            let margin_px = (SHADOW_MARGIN * self.dpi_scale).round() as i32;
-            let edge_gap_px = (14.0 * self.dpi_scale).round() as i32;
-
-            self.win_w = card_w_px + margin_px * 2;
-            self.win_h = (work.bottom - work.top - edge_gap_px * 2 + margin_px * 2).max(320);
-            self.screen_right = work.right;
-            self.dock_x = work.right - edge_gap_px - card_w_px - margin_px;
-            self.dock_y = work.top + edge_gap_px - margin_px;
+            let mut dpi_x = 0u32;
+            let mut dpi_y = 0u32;
+            let dpi = if GetDpiForMonitor(hmon, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y).is_ok()
+                && dpi_x > 0
+            {
+                dpi_x
+            } else {
+                GetDpiForWindow(self.hwnd)
+            };
+            let scale = if dpi == 0 { 1.0 } else { dpi as f32 / 96.0 };
+            (mi.rcWork, scale)
         }
+    }
+
+    fn apply_geometry(&mut self, work: RECT, dpi_scale: f32) {
+        self.current_work = work;
+        self.dpi_scale = dpi_scale.max(0.5);
+
+        let margin_px = (SHADOW_MARGIN * self.dpi_scale).round() as i32;
+        let edge_gap_px = (14.0 * self.dpi_scale).round() as i32;
+
+        let max_card_w_dip = ((work.right - work.left - edge_gap_px * 2) as f32 / self.dpi_scale)
+            .max(MIN_PANEL_WIDTH);
+        let card_w_dip = self
+            .config
+            .glass
+            .panel_width
+            .clamp(MIN_PANEL_WIDTH, MAX_PANEL_WIDTH.min(max_card_w_dip));
+        let card_w_px = (card_w_dip * self.dpi_scale).round() as i32;
+        self.win_w = card_w_px + margin_px * 2;
+        self.dock_x = work.right - edge_gap_px - card_w_px - margin_px;
+
+        let max_card_h_dip = ((work.bottom - work.top - edge_gap_px * 2) as f32 / self.dpi_scale)
+            .max(MIN_PANEL_HEIGHT);
+        let card_h_dip = self
+            .config
+            .glass
+            .panel_height
+            .map(|h| h.clamp(MIN_PANEL_HEIGHT, max_card_h_dip))
+            .unwrap_or(max_card_h_dip);
+        let max_top_dip = (max_card_h_dip - card_h_dip).max(0.0);
+        let top_offset_dip = self
+            .config
+            .glass
+            .panel_top_offset
+            .unwrap_or(max_top_dip * 0.5)
+            .clamp(0.0, max_top_dip);
+
+        let card_h_px = (card_h_dip * self.dpi_scale).round() as i32;
+        self.win_h = card_h_px + margin_px * 2;
+        self.dock_y =
+            work.top + edge_gap_px + (top_offset_dip * self.dpi_scale).round() as i32 - margin_px;
+        self.screen_right = work.right;
+    }
+
+    fn compute_dock_geometry(&mut self) {
+        let (work, dpi_scale) = self.monitor_work_and_dpi_at_cursor();
+        self.apply_geometry(work, dpi_scale);
     }
 
     fn reload_items(&mut self) {
@@ -303,6 +390,9 @@ impl AppState {
 
     fn show_drawer(&mut self, open_settings: bool) {
         self.settings_open = open_settings;
+        if open_settings {
+            self.settings_scroll = 0.0;
+        }
         self.recording_hotkey = false;
         self.renaming_index = None;
         self.renaming_tab = None;
@@ -469,6 +559,7 @@ impl AppState {
             search_query: &self.search_query,
             search_focused: self.search_focused,
             scroll_offset: self.scroll_offset,
+            settings_scroll: self.settings_scroll,
             max_scroll: renderer.last_max_scroll,
             selected_index: self.selected_index,
             hovered_index: self.hovered_index,
@@ -491,6 +582,9 @@ impl AppState {
             &mut self.icon_cache,
         );
         self.scroll_offset = self.scroll_offset.clamp(0.0, renderer.last_max_scroll);
+        self.settings_scroll = self
+            .settings_scroll
+            .clamp(0.0, renderer.last_settings_max_scroll);
     }
 
     fn set_toast(&mut self, msg: impl Into<String>) {
@@ -510,12 +604,28 @@ impl AppState {
         None
     }
 
-    fn is_in_left_resize_zone(&self, x_dip: f32, y_dip: f32) -> bool {
+    fn hit_test_resize_edge(&self, x_dip: f32, y_dip: f32) -> Option<ResizeEdge> {
+        let w_dip = self.win_w as f32 / self.dpi_scale.max(0.5);
         let h_dip = self.win_h as f32 / self.dpi_scale.max(0.5);
-        x_dip >= SHADOW_MARGIN - 6.0
-            && x_dip <= SHADOW_MARGIN + 10.0
-            && y_dip >= SHADOW_MARGIN
-            && y_dip <= h_dip - SHADOW_MARGIN
+        let left = SHADOW_MARGIN;
+        let right = w_dip - SHADOW_MARGIN;
+        let top = SHADOW_MARGIN;
+        let bottom = h_dip - SHADOW_MARGIN;
+
+        let in_v = y_dip >= top - 6.0 && y_dip <= bottom + 6.0;
+        let in_h = x_dip >= left - 6.0 && x_dip <= right + 6.0;
+        let near_left = in_v && x_dip >= left - 6.0 && x_dip <= left + 10.0;
+        let near_top = in_h && y_dip >= top - 6.0 && y_dip <= top + 9.0;
+        let near_bottom = in_h && y_dip >= bottom - 9.0 && y_dip <= bottom + 6.0;
+
+        match (near_left, near_top, near_bottom) {
+            (true, true, _) => Some(ResizeEdge::TopLeft),
+            (true, _, true) => Some(ResizeEdge::BottomLeft),
+            (true, false, false) => Some(ResizeEdge::Left),
+            (false, true, _) => Some(ResizeEdge::Top),
+            (false, false, true) => Some(ResizeEdge::Bottom),
+            (false, false, false) => None,
+        }
     }
 
     fn apply_slider_value(&mut self, kind: SliderKind, rect: UiRect, x_dip: f32) {
@@ -537,16 +647,96 @@ impl AppState {
         let y_dip = y_px as f32 / self.dpi_scale;
         self.mouse_dip = (x_dip, y_dip);
 
-        if self.resizing_left {
+        if let Some(edge) = self.active_resize {
             let mut pt = POINT::default();
             unsafe {
                 let _ = GetCursorPos(&mut pt);
             }
-            let delta_dip = (self.resize_start_cursor_x - pt.x) as f32 / self.dpi_scale;
-            let new_w = (self.resize_start_width + delta_dip).clamp(280.0, 720.0).round();
-            if (new_w - self.config.glass.panel_width).abs() >= 1.0 {
-                self.config.glass.panel_width = new_w;
-                self.compute_dock_geometry();
+            let dpi = self.resize_dpi.max(0.5);
+            let dx_dip = (pt.x - self.resize_start_cursor.x) as f32 / dpi;
+            let dy_dip = (pt.y - self.resize_start_cursor.y) as f32 / dpi;
+            let edge_gap_px = (14.0 * dpi).round() as i32;
+            let max_card_w_dip = ((self.resize_work.right - self.resize_work.left - edge_gap_px * 2)
+                as f32
+                / dpi)
+                .max(MIN_PANEL_WIDTH);
+            let max_card_h_dip = ((self.resize_work.bottom - self.resize_work.top - edge_gap_px * 2)
+                as f32
+                / dpi)
+                .max(MIN_PANEL_HEIGHT);
+
+            let mut changed = false;
+
+            if matches!(
+                edge,
+                ResizeEdge::Left | ResizeEdge::TopLeft | ResizeEdge::BottomLeft
+            ) {
+                let new_w = (self.resize_start_width - dx_dip)
+                    .clamp(MIN_PANEL_WIDTH, MAX_PANEL_WIDTH.min(max_card_w_dip))
+                    .round();
+                if (new_w - self.config.glass.panel_width).abs() >= 1.0 {
+                    self.config.glass.panel_width = new_w;
+                    changed = true;
+                }
+            }
+
+            if matches!(edge, ResizeEdge::Bottom | ResizeEdge::BottomLeft) {
+                let max_h = (max_card_h_dip - self.resize_start_top_offset).max(MIN_PANEL_HEIGHT);
+                let new_h = (self.resize_start_height + dy_dip)
+                    .clamp(MIN_PANEL_HEIGHT, max_h)
+                    .round();
+                let prev_h = self
+                    .config
+                    .glass
+                    .panel_height
+                    .unwrap_or(self.resize_start_height);
+                let prev_top = self
+                    .config
+                    .glass
+                    .panel_top_offset
+                    .unwrap_or(self.resize_start_top_offset);
+                if (new_h - prev_h).abs() >= 1.0
+                    || self.config.glass.panel_height.is_none()
+                    || (self.resize_start_top_offset - prev_top).abs() >= 1.0
+                {
+                    self.config.glass.panel_height = Some(new_h);
+                    self.config.glass.panel_top_offset =
+                        Some(self.resize_start_top_offset.round());
+                    changed = true;
+                }
+            }
+
+            if matches!(edge, ResizeEdge::Top | ResizeEdge::TopLeft) {
+                let bottom_dip = self.resize_start_top_offset + self.resize_start_height;
+                let max_top = (bottom_dip - MIN_PANEL_HEIGHT).max(0.0);
+                let new_top = (self.resize_start_top_offset + dy_dip)
+                    .clamp(0.0, max_top)
+                    .round();
+                let new_h = (bottom_dip - new_top)
+                    .clamp(MIN_PANEL_HEIGHT, max_card_h_dip)
+                    .round();
+                let prev_h = self
+                    .config
+                    .glass
+                    .panel_height
+                    .unwrap_or(self.resize_start_height);
+                let prev_top = self
+                    .config
+                    .glass
+                    .panel_top_offset
+                    .unwrap_or(self.resize_start_top_offset);
+                if (new_h - prev_h).abs() >= 1.0
+                    || (new_top - prev_top).abs() >= 1.0
+                    || self.config.glass.panel_height.is_none()
+                {
+                    self.config.glass.panel_height = Some(new_h);
+                    self.config.glass.panel_top_offset = Some(new_top);
+                    changed = true;
+                }
+            }
+
+            if changed {
+                self.apply_geometry(self.resize_work, dpi);
                 unsafe {
                     let _ = SetWindowPos(
                         self.hwnd,
@@ -624,15 +814,35 @@ impl AppState {
         let y_dip = y_px as f32 / self.dpi_scale;
         self.mouse_dip = (x_dip, y_dip);
 
-        if self.is_in_left_resize_zone(x_dip, y_dip) {
+        if let Some(edge) = self.hit_test_resize_edge(x_dip, y_dip) {
             let mut pt = POINT::default();
             unsafe {
                 let _ = GetCursorPos(&mut pt);
                 SetCapture(self.hwnd);
             }
-            self.resizing_left = true;
-            self.resize_start_cursor_x = pt.x;
+            let dpi = self.dpi_scale.max(0.5);
+            let margin_px = (SHADOW_MARGIN * dpi).round() as i32;
+            let edge_gap_px = (14.0 * dpi).round() as i32;
+            let max_card_h_dip =
+                ((self.current_work.bottom - self.current_work.top - edge_gap_px * 2) as f32 / dpi)
+                    .max(MIN_PANEL_HEIGHT);
+            let cur_card_h_dip = ((self.win_h - margin_px * 2) as f32 / dpi)
+                .clamp(MIN_PANEL_HEIGHT, max_card_h_dip);
+            let max_top_dip = (max_card_h_dip - cur_card_h_dip).max(0.0);
+            let cur_top_offset_dip = self
+                .config
+                .glass
+                .panel_top_offset
+                .unwrap_or(max_top_dip * 0.5)
+                .clamp(0.0, max_top_dip);
+
+            self.active_resize = Some(edge);
+            self.resize_start_cursor = pt;
             self.resize_start_width = self.config.glass.panel_width;
+            self.resize_start_height = cur_card_h_dip;
+            self.resize_start_top_offset = cur_top_offset_dip;
+            self.resize_work = self.current_work;
+            self.resize_dpi = dpi;
             return;
         }
 
@@ -678,6 +888,9 @@ impl AppState {
             }
             HitAction::ToggleSettings => {
                 self.settings_open = !self.settings_open;
+                if self.settings_open {
+                    self.settings_scroll = 0.0;
+                }
                 self.recording_hotkey = false;
                 self.renaming_index = None;
             }
@@ -763,35 +976,14 @@ impl AppState {
                 self.apply_slider_value(SliderKind::Radius, r, x_dip);
             }
             HitAction::ToggleAutostart => {
-                let next = !is_autostart_enabled();
-                if let Err(e) = set_autostart_enabled(next) {
-                    self.set_toast(e);
-                } else {
-                    self.set_toast(if next {
-                        "已开启开机自启动"
-                    } else {
-                        "已关闭开机自启动"
-                    });
-                }
+                self.toggle_autostart();
             }
             HitAction::AddVirtualTab => {
                 self.add_virtual_tab();
             }
             HitAction::ResetGlassDefaults => {
-                self.config.glass = GlassConfig::default();
+                self.config.glass.reset_visual_defaults();
                 let _ = self.config.save();
-                self.compute_dock_geometry();
-                unsafe {
-                    let _ = SetWindowPos(
-                        self.hwnd,
-                        HWND_TOPMOST,
-                        self.dock_x,
-                        self.dock_y,
-                        self.win_w,
-                        self.win_h,
-                        SWP_NOACTIVATE,
-                    );
-                }
                 self.capture_backdrop();
                 self.set_toast("已恢复默认液态玻璃参数");
             }
@@ -800,10 +992,27 @@ impl AppState {
         self.render_now(0.0);
     }
 
+    fn toggle_autostart(&mut self) {
+        let next = !is_autostart_enabled();
+        match set_autostart_enabled(next) {
+            Ok(()) => {
+                self.config.autostart = next;
+                let _ = self.config.save();
+                self.set_toast(if next {
+                    "已开启开机自启动"
+                } else {
+                    "已关闭开机自启动"
+                });
+            }
+            Err(e) => {
+                self.set_toast(e);
+            }
+        }
+    }
+
     fn handle_lbutton_up(&mut self) {
         self.drag_candidate = None;
-        if self.resizing_left {
-            self.resizing_left = false;
+        if self.active_resize.take().is_some() {
             unsafe {
                 let _ = ReleaseCapture();
             }
@@ -1229,11 +1438,19 @@ impl AppState {
     fn handle_wheel(&mut self, delta: i16, wparam: WPARAM) {
         let ctrl_down = (wparam.0 & 0x0008) != 0; // MK_CONTROL
         let steps = delta as f32 / 120.0;
-        if ctrl_down && !self.settings_open {
+        if self.settings_open {
+            let max_s = self
+                .renderer
+                .as_ref()
+                .map(|r| r.last_settings_max_scroll)
+                .unwrap_or(0.0);
+            self.settings_scroll = (self.settings_scroll - steps * 42.0).clamp(0.0, max_s);
+            self.render_now(0.0);
+        } else if ctrl_down {
             self.config.icon_size = (self.config.icon_size + steps * 4.0).clamp(32.0, 80.0);
             let _ = self.config.save();
             self.render_now(0.0);
-        } else if !self.settings_open {
+        } else {
             let max_s = self
                 .renderer
                 .as_ref()
@@ -1463,6 +1680,10 @@ unsafe extern "system" fn wnd_proc(
         state.toggle_drawer();
         return LRESULT(0);
     }
+    if msg == state.msg_taskbar_created && state.msg_taskbar_created != 0 {
+        state._tray.readd();
+        return LRESULT(0);
+    }
 
     match msg {
         WM_ERASEBKGND => LRESULT(1),
@@ -1497,8 +1718,7 @@ unsafe extern "system" fn wnd_proc(
                 }
                 MENU_SETTINGS => state.show_drawer(true),
                 MENU_AUTOSTART => {
-                    let next = !is_autostart_enabled();
-                    let _ = set_autostart_enabled(next);
+                    state.toggle_autostart();
                     if state.vis == DrawerVis::Visible {
                         state.render_now(0.0);
                     }
@@ -1517,10 +1737,19 @@ unsafe extern "system" fn wnd_proc(
                 && !state.config.pinned
                 && !state.in_modal_dialog
                 && !state.is_dragging
-                && !state.resizing_left
+                && state.active_resize.is_none()
                 && !state.recording_hotkey
             {
                 state.hide_drawer();
+            }
+            LRESULT(0)
+        }
+        WM_CAPTURECHANGED => {
+            if state.active_resize.take().is_some() {
+                let _ = state.config.save();
+            }
+            if state.active_slider.take().is_some() {
+                let _ = state.config.save();
             }
             LRESULT(0)
         }
@@ -1531,11 +1760,15 @@ unsafe extern "system" fn wnd_proc(
                 let _ = windows::Win32::Graphics::Gdi::ScreenToClient(hwnd, &mut pt);
                 let x_dip = pt.x as f32 / state.dpi_scale.max(0.5);
                 let y_dip = pt.y as f32 / state.dpi_scale.max(0.5);
-                let cursor_id = if state.resizing_left || state.is_in_left_resize_zone(x_dip, y_dip)
-                {
-                    IDC_SIZEWE
-                } else {
-                    IDC_ARROW
+                let edge = state
+                    .active_resize
+                    .or_else(|| state.hit_test_resize_edge(x_dip, y_dip));
+                let cursor_id = match edge {
+                    Some(ResizeEdge::Left) => IDC_SIZEWE,
+                    Some(ResizeEdge::Top | ResizeEdge::Bottom) => IDC_SIZENS,
+                    Some(ResizeEdge::TopLeft) => IDC_SIZENWSE,
+                    Some(ResizeEdge::BottomLeft) => IDC_SIZENESW,
+                    None => IDC_ARROW,
                 };
                 if let Ok(cur) = LoadCursorW(None, cursor_id) {
                     let _ = SetCursor(cur);
@@ -1547,11 +1780,14 @@ unsafe extern "system" fn wnd_proc(
         WM_TIMER => {
             match wparam.0 {
                 TIMER_ANIM => state.tick_animation(),
-                TIMER_HOTKEY_HEAL => state.hotkey.self_heal(),
+                TIMER_HOTKEY_HEAL => {
+                    state.hotkey.self_heal();
+                    state._tray.ensure_added();
+                }
                 TIMER_BACKDROP_REFRESH => {
                     if state.vis == DrawerVis::Visible
                         && !state.is_dragging
-                        && !state.resizing_left
+                        && state.active_resize.is_none()
                         && state.active_slider.is_none()
                     {
                         state.capture_backdrop();
@@ -1621,7 +1857,7 @@ unsafe extern "system" fn wnd_proc(
             LRESULT(0)
         }
         WM_DPICHANGED => {
-            if state.vis == DrawerVis::Visible {
+            if matches!(state.vis, DrawerVis::Visible | DrawerVis::SlidingIn) {
                 state.compute_dock_geometry();
                 let _ = SetWindowPos(
                     hwnd,

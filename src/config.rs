@@ -1,12 +1,13 @@
 use serde::{Deserialize, Serialize};
 use std::ffi::OsString;
 use std::os::windows::ffi::OsStrExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::ERROR_SUCCESS;
 use windows::Win32::System::Registry::{
-    RegCloseKey, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
-    HKEY, HKEY_CURRENT_USER, KEY_READ, KEY_WRITE, REG_DWORD, REG_SZ,
+    RegCloseKey, RegCreateKeyExW, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
+    HKEY, HKEY_CURRENT_USER, KEY_READ, KEY_WRITE, REG_BINARY, REG_DWORD, REG_OPTION_NON_VOLATILE,
+    REG_SZ,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     MOD_ALT, MOD_CONTROL, MOD_SHIFT, MOD_WIN,
@@ -62,7 +63,12 @@ pub enum GlassTheme {
     Dark,
 }
 
+pub const MIN_PANEL_WIDTH: f32 = 280.0;
+pub const MAX_PANEL_WIDTH: f32 = 720.0;
+pub const MIN_PANEL_HEIGHT: f32 = 320.0;
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct GlassConfig {
     pub theme: GlassTheme,
     pub blur_px: f32,
@@ -70,6 +76,8 @@ pub struct GlassConfig {
     pub chromatic_aberration: f32,
     pub corner_radius: f32,
     pub panel_width: f32,
+    pub panel_height: Option<f32>,
+    pub panel_top_offset: Option<f32>,
 }
 
 impl Default for GlassConfig {
@@ -81,6 +89,8 @@ impl Default for GlassConfig {
             chromatic_aberration: 0.35,
             corner_radius: 24.0,
             panel_width: 390.0,
+            panel_height: None,
+            panel_top_offset: None,
         }
     }
 }
@@ -91,15 +101,30 @@ impl GlassConfig {
         self.refraction = self.refraction.clamp(0.0, 1.0);
         self.chromatic_aberration = self.chromatic_aberration.clamp(0.0, 1.0);
         self.corner_radius = self.corner_radius.clamp(8.0, 36.0);
-        self.panel_width = self.panel_width.clamp(280.0, 720.0);
+        self.panel_width = self.panel_width.clamp(MIN_PANEL_WIDTH, MAX_PANEL_WIDTH);
+        if let Some(ref mut h) = self.panel_height {
+            *h = h.clamp(MIN_PANEL_HEIGHT, 2400.0);
+        }
+        if let Some(ref mut y) = self.panel_top_offset {
+            *y = y.clamp(0.0, 2400.0);
+        }
+    }
+
+    pub fn reset_visual_defaults(&mut self) {
+        let def = Self::default();
+        self.theme = def.theme;
+        self.blur_px = def.blur_px;
+        self.refraction = def.refraction;
+        self.chromatic_aberration = def.chromatic_aberration;
+        self.corner_radius = def.corner_radius;
     }
 }
 
 pub const CURRENT_CONFIG_VERSION: u32 = 2;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct AppConfig {
-    #[serde(default)]
     pub config_version: u32,
     pub hotkey: HotkeyConfig,
     pub tabs: Vec<TabConfig>,
@@ -108,6 +133,7 @@ pub struct AppConfig {
     pub icon_size: f32,
     pub glass: GlassConfig,
     pub pinned: bool,
+    pub autostart: bool,
 }
 
 impl Default for AppConfig {
@@ -127,6 +153,7 @@ impl Default for AppConfig {
             icon_size: 48.0,
             glass: GlassConfig::default(),
             pinned: false,
+            autostart: false,
         }
     }
 }
@@ -265,7 +292,58 @@ pub fn system_uses_light_theme() -> bool {
 }
 
 const RUN_SUBKEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
+const STARTUP_APPROVED_SUBKEY: &str =
+    r"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run";
 const RUN_VALUE_NAME: &str = "GlassDock";
+
+fn extract_exe_path_from_run_cmd(raw: &str) -> &str {
+    let trimmed = raw.trim().trim_end_matches('\0').trim();
+    if let Some(rest) = trimmed.strip_prefix('"') {
+        if let Some(end) = rest.find('"') {
+            return &rest[..end];
+        }
+    }
+    trimmed
+}
+
+fn strip_verbatim_prefix(path: &str) -> &str {
+    path.strip_prefix(r"\\?\").unwrap_or(path)
+}
+
+fn is_startup_approved_disabled() -> bool {
+    let subkey = to_wide_null(STARTUP_APPROVED_SUBKEY);
+    let val_name = to_wide_null(RUN_VALUE_NAME);
+    unsafe {
+        let mut hkey = HKEY::default();
+        if RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            PCWSTR(subkey.as_ptr()),
+            0,
+            KEY_READ,
+            &mut hkey,
+        ) != ERROR_SUCCESS
+        {
+            return false;
+        }
+        let mut buf = [0u8; 32];
+        let mut data_size: u32 = buf.len() as u32;
+        let mut val_type = REG_BINARY;
+        let status = RegQueryValueExW(
+            hkey,
+            PCWSTR(val_name.as_ptr()),
+            None,
+            Some(&mut val_type),
+            Some(buf.as_mut_ptr()),
+            Some(&mut data_size),
+        );
+        let _ = RegCloseKey(hkey);
+        if status == ERROR_SUCCESS && data_size >= 1 {
+            buf[0] != 0x02
+        } else {
+            false
+        }
+    }
+}
 
 pub fn is_autostart_enabled() -> bool {
     let subkey = to_wide_null(RUN_SUBKEY);
@@ -283,16 +361,59 @@ pub fn is_autostart_enabled() -> bool {
             return false;
         }
         let mut data_size: u32 = 0;
+        let mut val_type = REG_SZ;
         let status = RegQueryValueExW(
             hkey,
             PCWSTR(val_name.as_ptr()),
             None,
-            None,
+            Some(&mut val_type),
             None,
             Some(&mut data_size),
         );
+        if status != ERROR_SUCCESS || data_size < 2 {
+            let _ = RegCloseKey(hkey);
+            return false;
+        }
+        let mut wide_buf = vec![0u16; (data_size as usize + 1) / 2];
+        let mut actual_size = (wide_buf.len() * std::mem::size_of::<u16>()) as u32;
+        let status2 = RegQueryValueExW(
+            hkey,
+            PCWSTR(val_name.as_ptr()),
+            None,
+            Some(&mut val_type),
+            Some(wide_buf.as_mut_ptr() as *mut u8),
+            Some(&mut actual_size),
+        );
         let _ = RegCloseKey(hkey);
-        status == ERROR_SUCCESS && data_size > 0
+        if status2 != ERROR_SUCCESS {
+            return false;
+        }
+        let used_u16 = (actual_size as usize) / 2;
+        let raw_str = String::from_utf16_lossy(&wide_buf[..used_u16]);
+        let exe_str = extract_exe_path_from_run_cmd(&raw_str);
+        if exe_str.is_empty() || !Path::new(exe_str).exists() {
+            return false;
+        }
+    }
+    !is_startup_approved_disabled()
+}
+
+fn clear_startup_approved_entry() {
+    let subkey = to_wide_null(STARTUP_APPROVED_SUBKEY);
+    let val_name = to_wide_null(RUN_VALUE_NAME);
+    unsafe {
+        let mut hkey = HKEY::default();
+        if RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            PCWSTR(subkey.as_ptr()),
+            0,
+            KEY_WRITE,
+            &mut hkey,
+        ) == ERROR_SUCCESS
+        {
+            let _ = RegDeleteValueW(hkey, PCWSTR(val_name.as_ptr()));
+            let _ = RegCloseKey(hkey);
+        }
     }
 }
 
@@ -301,12 +422,16 @@ pub fn set_autostart_enabled(enabled: bool) -> Result<(), String> {
     let val_name = to_wide_null(RUN_VALUE_NAME);
     unsafe {
         let mut hkey = HKEY::default();
-        let open_res = RegOpenKeyExW(
+        let open_res = RegCreateKeyExW(
             HKEY_CURRENT_USER,
             PCWSTR(subkey.as_ptr()),
             0,
+            PCWSTR::null(),
+            REG_OPTION_NON_VOLATILE,
             KEY_WRITE,
+            None,
             &mut hkey,
+            None,
         );
         if open_res != ERROR_SUCCESS {
             return Err(format!("无法打开开机自启注册表项: {:?}", open_res));
@@ -314,7 +439,9 @@ pub fn set_autostart_enabled(enabled: bool) -> Result<(), String> {
 
         let res = if enabled {
             let exe = std::env::current_exe().map_err(|e| e.to_string())?;
-            let quoted = format!("\"{}\"", exe.to_string_lossy());
+            let exe_lossy = exe.to_string_lossy();
+            let clean_path = strip_verbatim_prefix(&exe_lossy);
+            let quoted = format!("\"{}\"", clean_path);
             let wide = to_wide_null(&quoted);
             let byte_slice = std::slice::from_raw_parts(
                 wide.as_ptr() as *const u8,
@@ -328,6 +455,7 @@ pub fn set_autostart_enabled(enabled: bool) -> Result<(), String> {
                 Some(byte_slice),
             );
             if st == ERROR_SUCCESS {
+                clear_startup_approved_entry();
                 Ok(())
             } else {
                 Err(format!("写入开机自启失败: {:?}", st))
@@ -335,6 +463,7 @@ pub fn set_autostart_enabled(enabled: bool) -> Result<(), String> {
         } else {
             let st = RegDeleteValueW(hkey, PCWSTR(val_name.as_ptr()));
             if st == ERROR_SUCCESS || st.0 == 2 {
+                clear_startup_approved_entry();
                 Ok(())
             } else {
                 Err(format!("移除开机自启失败: {:?}", st))
@@ -429,5 +558,50 @@ mod tests {
         assert_eq!(mod_label(MOD_ALT.0, 0x20), "Alt + Space");
         assert_eq!(mod_label(0, 0x76), "F7");
         assert_eq!(mod_label(MOD_CONTROL.0 | MOD_SHIFT.0, b'Q' as u32), "Ctrl + Shift + Q");
+    }
+
+    #[test]
+    fn legacy_v03_config_preserves_width_and_defaults_new_fields() {
+        let legacy_json = r#"{
+            "config_version": 2,
+            "hotkey": { "mode": "DoubleCtrl", "modifiers": 0, "vk": 0 },
+            "tabs": [{ "id": "box_1", "name": "文件盒", "kind": { "type": "Virtual", "items": [] } }],
+            "active_tab_index": 0,
+            "view_mode": "Grid",
+            "icon_size": 48.0,
+            "glass": {
+                "theme": "System",
+                "blur_px": 0.0,
+                "refraction": 0.2,
+                "chromatic_aberration": 0.2,
+                "corner_radius": 20.0,
+                "panel_width": 280.0
+            },
+            "pinned": false
+        }"#;
+        let mut parsed: AppConfig = serde_json::from_str(legacy_json).unwrap();
+        parsed.sanitize();
+        assert_eq!(parsed.glass.panel_width, 280.0);
+        assert_eq!(parsed.glass.panel_height, None);
+        assert_eq!(parsed.glass.panel_top_offset, None);
+        assert!(!parsed.autostart);
+    }
+
+    #[test]
+    fn panel_height_clamp_and_reset_visual_defaults_preserves_size() {
+        let mut cfg = AppConfig::default();
+        cfg.glass.panel_width = 510.0;
+        cfg.glass.panel_height = Some(120.0);
+        cfg.glass.panel_top_offset = Some(-40.0);
+        cfg.glass.blur_px = 5.0;
+        cfg.sanitize();
+        assert_eq!(cfg.glass.panel_height, Some(MIN_PANEL_HEIGHT));
+        assert_eq!(cfg.glass.panel_top_offset, Some(0.0));
+
+        cfg.glass.reset_visual_defaults();
+        assert_eq!(cfg.glass.blur_px, GlassConfig::default().blur_px);
+        assert_eq!(cfg.glass.panel_width, 510.0);
+        assert_eq!(cfg.glass.panel_height, Some(MIN_PANEL_HEIGHT));
+        assert_eq!(cfg.glass.panel_top_offset, Some(0.0));
     }
 }

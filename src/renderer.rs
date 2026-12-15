@@ -148,6 +148,7 @@ pub struct UiFrameState<'a> {
     pub search_query: &'a str,
     pub search_focused: bool,
     pub scroll_offset: f32,
+    pub settings_scroll: f32,
     pub max_scroll: f32,
     pub selected_index: Option<usize>,
     pub hovered_index: Option<usize>,
@@ -210,6 +211,7 @@ pub struct GlassRenderer {
     pub hit_boxes: Vec<HitBox>,
     pub content_rect: UiRect,
     pub last_max_scroll: f32,
+    pub last_settings_max_scroll: f32,
 }
 
 impl GlassRenderer {
@@ -341,6 +343,7 @@ impl GlassRenderer {
                     h: 0.0,
                 },
                 last_max_scroll: 0.0,
+                last_settings_max_scroll: 0.0,
             })
         }
     }
@@ -625,7 +628,7 @@ impl GlassRenderer {
         let inner_x = card.x + pad;
         let inner_w = card.w - pad * 2.0;
 
-        // Subtle vertical left-edge drag-to-resize grip indicator
+        // Subtle vertical left-edge & horizontal top/bottom resize grip indicators
         let grip_rect = UiRect {
             x: card.x + 5.0,
             y: card.y + card.h * 0.5 - 19.0,
@@ -633,6 +636,22 @@ impl GlassRenderer {
             h: 38.0,
         };
         fill_round(ctx, grip_rect, 1.5, &brush_border, None);
+
+        let top_grip_rect = UiRect {
+            x: card.x + card.w * 0.5 - 19.0,
+            y: card.y + 4.5,
+            w: 38.0,
+            h: 3.0,
+        };
+        fill_round(ctx, top_grip_rect, 1.5, &brush_border, None);
+
+        let bottom_grip_rect = UiRect {
+            x: card.x + card.w * 0.5 - 19.0,
+            y: card.y + card.h - 7.5,
+            w: 38.0,
+            h: 3.0,
+        };
+        fill_round(ctx, bottom_grip_rect, 1.5, &brush_border, None);
 
         // 1. Unified Compact Top Bar (Tabs on left in Files mode; Back + Title in Settings mode)
         let header_y = card.y + 14.0;
@@ -779,6 +798,22 @@ impl GlassRenderer {
                 &brush_accent_border,
                 &brush_danger,
             )?;
+            if let Some(toast) = state.status_toast {
+                let toast_rect = UiRect {
+                    x: inner_x + 16.0,
+                    y: card.y + card.h - 44.0,
+                    w: inner_w - 32.0,
+                    h: 28.0,
+                };
+                fill_round(
+                    ctx,
+                    toast_rect,
+                    14.0,
+                    &brush_pill_active,
+                    Some((&brush_accent_border, 1.0)),
+                );
+                draw_text_centered(ctx, &self.font_small, toast, toast_rect, &brush_text);
+            }
             return Ok(());
         }
 
@@ -1353,9 +1388,9 @@ impl GlassRenderer {
         &mut self,
         ctx: &ID2D1RenderTarget,
         x: f32,
-        mut y: f32,
+        start_y: f32,
         w: f32,
-        _avail_h: f32,
+        avail_h: f32,
         state: &UiFrameState<'_>,
         brush_text: &ID2D1SolidColorBrush,
         brush_muted: &ID2D1SolidColorBrush,
@@ -1367,6 +1402,19 @@ impl GlassRenderer {
         brush_accent_border: &ID2D1SolidColorBrush,
         brush_danger: &ID2D1SolidColorBrush,
     ) -> windows::core::Result<()> {
+        let clip_rect = UiRect {
+            x: x - 2.0,
+            y: start_y,
+            w: w + 4.0,
+            h: avail_h.max(40.0),
+        };
+        ctx.PushAxisAlignedClip(
+            &clip_rect.to_d2d(),
+            windows::Win32::Graphics::Direct2D::D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+        );
+
+        let mut y = start_y - state.settings_scroll;
+
         // Section 1: Hotkey (Double Ctrl + Custom Record)
         let hk_label = format!("全局唤出热键（当前: {}）", format_hotkey(&state.config.hotkey));
         draw_text_single(
@@ -1402,10 +1450,12 @@ impl GlassRenderer {
             Some((if is_dbl_ctrl { brush_accent_border } else { brush_border }, 1.0)),
         );
         draw_text_centered(ctx, &self.font_small, "双击 Ctrl（默认）", dbl_rect, brush_text);
-        self.hit_boxes.push(HitBox {
-            rect: dbl_rect,
-            action: HitAction::PresetHotkeyDoubleCtrl,
-        });
+        push_clipped_hit(
+            &mut self.hit_boxes,
+            clip_rect,
+            dbl_rect,
+            HitAction::PresetHotkeyDoubleCtrl,
+        );
 
         let rec_rect = UiRect {
             x: x + hk_pill_w + 6.0,
@@ -1443,10 +1493,12 @@ impl GlassRenderer {
             )),
         );
         draw_text_centered(ctx, &self.font_small, rec_label, rec_rect, brush_text);
-        self.hit_boxes.push(HitBox {
-            rect: rec_rect,
-            action: HitAction::RecordCustomHotkey,
-        });
+        push_clipped_hit(
+            &mut self.hit_boxes,
+            clip_rect,
+            rec_rect,
+            HitAction::RecordCustomHotkey,
+        );
         y += 38.0;
 
         if let Some(err) = state.hotkey_error {
@@ -1501,18 +1553,15 @@ impl GlassRenderer {
                 Some((if active { brush_accent_border } else { brush_border }, 1.0)),
             );
             draw_text_centered(ctx, &self.font_small, label, r, brush_text);
-            self.hit_boxes.push(HitBox {
-                rect: r,
-                action: HitAction::SetTheme(theme),
-            });
+            push_clipped_hit(&mut self.hit_boxes, clip_rect, r, HitAction::SetTheme(theme));
         }
         y += 40.0;
 
-        // Section 3: Real-time Liquid Glass Shader Sliders (Width adjusted by dragging left edge)
+        // Section 3: Real-time Liquid Glass Shader Sliders (Width & height adjusted by dragging edges)
         draw_text_single(
             ctx,
             &self.font_small,
-            "液态玻璃调参（左边缘可拖拽调整宽度）",
+            "液态玻璃调参（左/上/下边缘可拖拽调宽高）",
             UiRect { x, y, w, h: 20.0 },
             brush_muted,
         );
@@ -1617,10 +1666,7 @@ impl GlassRenderer {
                 Some((brush_accent_border, 1.5)),
             );
 
-            self.hit_boxes.push(HitBox {
-                rect: track_hit,
-                action: action_fn(track_hit),
-            });
+            push_clipped_hit(&mut self.hit_boxes, clip_rect, track_hit, action_fn(track_hit));
             y += 26.0;
         }
 
@@ -1676,10 +1722,12 @@ impl GlassRenderer {
             h: 16.0,
         };
         fill_round(ctx, dot, 8.0, brush_text, None);
-        self.hit_boxes.push(HitBox {
-            rect: auto_row,
-            action: HitAction::ToggleAutostart,
-        });
+        push_clipped_hit(
+            &mut self.hit_boxes,
+            clip_rect,
+            auto_row,
+            HitAction::ToggleAutostart,
+        );
         y += 42.0;
 
         let btn_virt = UiRect {
@@ -1700,10 +1748,12 @@ impl GlassRenderer {
             Some((brush_border, 1.0)),
         );
         draw_text_centered(ctx, &self.font_small, "+ 新建空白分组", btn_virt, brush_text);
-        self.hit_boxes.push(HitBox {
-            rect: btn_virt,
-            action: HitAction::AddVirtualTab,
-        });
+        push_clipped_hit(
+            &mut self.hit_boxes,
+            clip_rect,
+            btn_virt,
+            HitAction::AddVirtualTab,
+        );
         y += 40.0;
 
         let reset_btn = UiRect {
@@ -1724,10 +1774,32 @@ impl GlassRenderer {
             Some((brush_border, 1.0)),
         );
         draw_text_centered(ctx, &self.font_small, "恢复默认玻璃效果参数", reset_btn, brush_muted);
-        self.hit_boxes.push(HitBox {
-            rect: reset_btn,
-            action: HitAction::ResetGlassDefaults,
-        });
+        push_clipped_hit(
+            &mut self.hit_boxes,
+            clip_rect,
+            reset_btn,
+            HitAction::ResetGlassDefaults,
+        );
+        y += 32.0;
+
+        let total_h = (y + state.settings_scroll) - start_y;
+        self.last_settings_max_scroll = (total_h - clip_rect.h).max(0.0);
+
+        if self.last_settings_max_scroll > 1.0 {
+            let ratio = (clip_rect.h / (clip_rect.h + self.last_settings_max_scroll)).clamp(0.15, 1.0);
+            let thumb_h = (clip_rect.h * ratio).max(24.0);
+            let scroll_t = (state.settings_scroll / self.last_settings_max_scroll).clamp(0.0, 1.0);
+            let thumb_y = clip_rect.y + scroll_t * (clip_rect.h - thumb_h);
+            let sb_rect = UiRect {
+                x: x + w - 2.0,
+                y: thumb_y,
+                w: 3.0,
+                h: thumb_h,
+            };
+            fill_round(ctx, sb_rect, 1.5, brush_border, None);
+        }
+
+        ctx.PopAxisAlignedClip();
 
         Ok(())
     }
@@ -1743,6 +1815,27 @@ impl GlassRenderer {
             }
         }
         (text.len() as f32) * 7.5
+    }
+}
+
+fn push_clipped_hit(
+    hit_boxes: &mut Vec<HitBox>,
+    clip: UiRect,
+    rect: UiRect,
+    action: HitAction,
+) {
+    let y0 = rect.y.max(clip.y);
+    let y1 = (rect.y + rect.h).min(clip.y + clip.h);
+    if y1 > y0 {
+        hit_boxes.push(HitBox {
+            rect: UiRect {
+                x: rect.x,
+                y: y0,
+                w: rect.w,
+                h: y1 - y0,
+            },
+            action,
+        });
     }
 }
 

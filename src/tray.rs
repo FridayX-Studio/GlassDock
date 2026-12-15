@@ -35,24 +35,18 @@ pub struct TrayIcon {
 impl TrayIcon {
     pub fn new(hwnd: HWND) -> Self {
         let icon = load_tray_hicon();
-        let mut tip = [0u16; 128];
-        let tip_w = to_wide_null("GlassDock · 液态玻璃文件盒");
-        let copy_len = tip_w.len().min(127);
-        tip[..copy_len].copy_from_slice(&tip_w[..copy_len]);
-
-        let mut nid = NOTIFYICONDATAW {
-            cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
-            hWnd: hwnd,
-            uID: TRAY_ID,
-            uFlags: NIF_MESSAGE | NIF_ICON | NIF_TIP,
-            uCallbackMessage: WM_APP_TRAY,
-            hIcon: icon,
-            szTip: tip,
-            ..Default::default()
-        };
-
-        let added = unsafe { Shell_NotifyIconW(NIM_ADD, &mut nid).as_bool() };
+        let added = add_tray_icon(hwnd, icon);
         Self { hwnd, icon, added }
+    }
+
+    pub fn ensure_added(&mut self) {
+        if !self.added {
+            self.added = add_tray_icon(self.hwnd, self.icon);
+        }
+    }
+
+    pub fn readd(&mut self) {
+        self.added = add_tray_icon(self.hwnd, self.icon);
     }
 
     pub fn show_context_menu(&self) {
@@ -115,6 +109,26 @@ impl Drop for TrayIcon {
             }
         }
     }
+}
+
+fn add_tray_icon(hwnd: HWND, icon: HICON) -> bool {
+    let mut tip = [0u16; 128];
+    let tip_w = to_wide_null("GlassDock · 液态玻璃文件盒");
+    let copy_len = tip_w.len().min(127);
+    tip[..copy_len].copy_from_slice(&tip_w[..copy_len]);
+
+    let mut nid = NOTIFYICONDATAW {
+        cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
+        hWnd: hwnd,
+        uID: TRAY_ID,
+        uFlags: NIF_MESSAGE | NIF_ICON | NIF_TIP,
+        uCallbackMessage: WM_APP_TRAY,
+        hIcon: icon,
+        szTip: tip,
+        ..Default::default()
+    };
+
+    unsafe { Shell_NotifyIconW(NIM_ADD, &mut nid).as_bool() }
 }
 
 fn load_tray_hicon() -> HICON {

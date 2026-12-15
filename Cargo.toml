@@ -1,6 +1,6 @@
 [package]
 name = "GlassDock"
-version = "0.3.0"
+version = "0.4.0"
 edition = "2021"
 authors = ["GlassDock Contributors"]
 description = "Ultra-lightweight Windows right-edge Liquid Glass file box with global hotkey summon"
