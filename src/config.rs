@@ -120,7 +120,7 @@ impl GlassConfig {
     }
 }
 
-pub const CURRENT_CONFIG_VERSION: u32 = 2;
+pub const CURRENT_CONFIG_VERSION: u32 = 3;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -138,10 +138,13 @@ pub struct AppConfig {
 
 impl Default for AppConfig {
     fn default() -> Self {
+        let default_dir = Self::default_drawer_dir();
         let tabs = vec![TabConfig {
             id: "box_1".to_string(),
             name: "文件盒".to_string(),
-            kind: TabKind::Virtual { items: Vec::new() },
+            kind: TabKind::RealFolder {
+                path: default_dir.to_string_lossy().into_owned(),
+            },
         }];
 
         Self {
@@ -174,6 +177,20 @@ impl AppConfig {
         PathBuf::from("glassdock.json")
     }
 
+    pub fn default_drawer_dir() -> PathBuf {
+        if let Ok(exe) = std::env::current_exe() {
+            if let Some(dir) = exe.parent() {
+                if is_dir_writable(dir) {
+                    return dir.join("GlassDock_Box");
+                }
+            }
+        }
+        if let Ok(appdata) = std::env::var("APPDATA") {
+            return PathBuf::from(appdata).join("GlassDock").join("Box");
+        }
+        PathBuf::from("GlassDock_Box")
+    }
+
     pub fn clips_dir() -> PathBuf {
         if let Ok(exe) = std::env::current_exe() {
             if let Some(dir) = exe.parent() {
@@ -193,10 +210,7 @@ impl AppConfig {
         if let Ok(text) = std::fs::read_to_string(&path) {
             if let Ok(mut cfg) = serde_json::from_str::<AppConfig>(&text) {
                 if cfg.config_version < CURRENT_CONFIG_VERSION {
-                    cfg.config_version = CURRENT_CONFIG_VERSION;
-                    cfg.hotkey = HotkeyConfig::default();
-                    cfg.tabs = Self::default().tabs;
-                    cfg.active_tab_index = 0;
+                    cfg.migrate_to_current(Self::default_drawer_dir());
                     cfg.sanitize();
                     let _ = cfg.save();
                     return cfg;
@@ -208,6 +222,37 @@ impl AppConfig {
         let cfg = Self::default();
         let _ = cfg.save();
         cfg
+    }
+
+    fn migrate_to_current(&mut self, default_dir: PathBuf) {
+        if self.config_version < 2 {
+            self.hotkey = HotkeyConfig::default();
+            self.tabs = vec![TabConfig {
+                id: "box_1".to_string(),
+                name: "文件盒".to_string(),
+                kind: TabKind::RealFolder {
+                    path: default_dir.to_string_lossy().into_owned(),
+                },
+            }];
+            self.active_tab_index = 0;
+        } else if self.config_version < 3 {
+            let mut virtual_migrated = 0usize;
+            for tab in &mut self.tabs {
+                if matches!(tab.kind, TabKind::Virtual { .. }) {
+                    let folder = if virtual_migrated == 0 {
+                        default_dir.clone()
+                    } else {
+                        let safe_name = sanitize_folder_component(&tab.name, virtual_migrated);
+                        default_dir.join(safe_name)
+                    };
+                    virtual_migrated += 1;
+                    tab.kind = TabKind::RealFolder {
+                        path: folder.to_string_lossy().into_owned(),
+                    };
+                }
+            }
+        }
+        self.config_version = CURRENT_CONFIG_VERSION;
     }
 
     pub fn save(&self) -> Result<(), String> {
@@ -223,7 +268,7 @@ impl AppConfig {
         self.icon_size = self.icon_size.clamp(32.0, 80.0);
         self.glass.clamp();
         if self.tabs.is_empty() {
-            *self = Self::default();
+            self.tabs = Self::default().tabs;
         }
         if self.active_tab_index >= self.tabs.len() {
             self.active_tab_index = 0;
@@ -236,6 +281,26 @@ impl AppConfig {
             GlassTheme::Dark => true,
             GlassTheme::System => !system_uses_light_theme(),
         }
+    }
+}
+
+fn sanitize_folder_component(name: &str, idx: usize) -> String {
+    let cleaned: String = name
+        .trim()
+        .chars()
+        .map(|c| {
+            if matches!(c, '\\' | '/' | ':' | '*' | '?' | '"' | '<' | '>' | '|') {
+                '_'
+            } else {
+                c
+            }
+        })
+        .collect();
+    let trimmed = cleaned.trim().trim_matches('.');
+    if trimmed.is_empty() {
+        format!("分组_{idx}")
+    } else {
+        trimmed.to_string()
     }
 }
 
@@ -545,12 +610,62 @@ mod tests {
     }
 
     #[test]
-    fn default_is_blank_virtual_box_with_double_ctrl() {
+    fn default_is_real_folder_box_with_double_ctrl() {
         let cfg = AppConfig::default();
+        assert_eq!(cfg.config_version, CURRENT_CONFIG_VERSION);
         assert_eq!(cfg.hotkey.mode, HotkeyMode::DoubleCtrl);
         assert_eq!(cfg.tabs.len(), 1);
         assert_eq!(cfg.tabs[0].name, "文件盒");
-        assert!(matches!(&cfg.tabs[0].kind, TabKind::Virtual { items } if items.is_empty()));
+        assert!(matches!(&cfg.tabs[0].kind, TabKind::RealFolder { path } if !path.is_empty()));
+    }
+
+    #[test]
+    fn migrate_v2_virtual_tabs_to_real_folders_preserving_settings() {
+        let v2_json = r#"{
+            "config_version": 2,
+            "hotkey": { "mode": "Combo", "modifiers": 1, "vk": 32 },
+            "tabs": [
+                { "id": "box_1", "name": "文件盒", "kind": { "type": "Virtual", "items": ["C:\\a.txt"] } },
+                { "id": "virtual_2", "name": "工作", "kind": { "type": "Virtual", "items": [] } }
+            ],
+            "active_tab_index": 1,
+            "view_mode": "List",
+            "icon_size": 56.0,
+            "glass": {
+                "theme": "Dark",
+                "blur_px": 22.0,
+                "refraction": 0.6,
+                "chromatic_aberration": 0.4,
+                "corner_radius": 20.0,
+                "panel_width": 440.0
+            },
+            "pinned": true,
+            "autostart": true
+        }"#;
+        let mut cfg: AppConfig = serde_json::from_str(v2_json).unwrap();
+        let base = PathBuf::from(r"D:\MyGlassBox");
+        cfg.migrate_to_current(base.clone());
+        cfg.sanitize();
+
+        assert_eq!(cfg.config_version, CURRENT_CONFIG_VERSION);
+        assert_eq!(cfg.hotkey.mode, HotkeyMode::Combo);
+        assert_eq!(cfg.glass.panel_width, 440.0);
+        assert!(cfg.pinned);
+        assert!(cfg.autostart);
+        assert_eq!(cfg.active_tab_index, 1);
+        assert_eq!(cfg.tabs.len(), 2);
+        assert_eq!(
+            cfg.tabs[0].kind,
+            TabKind::RealFolder {
+                path: base.to_string_lossy().into_owned()
+            }
+        );
+        assert_eq!(
+            cfg.tabs[1].kind,
+            TabKind::RealFolder {
+                path: base.join("工作").to_string_lossy().into_owned()
+            }
+        );
     }
 
     #[test]

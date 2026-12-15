@@ -10,16 +10,19 @@ use windows::Win32::Graphics::Gdi::{
     CreateCompatibleDC, DeleteDC, GetDIBits, GetObjectW, BITMAP, BITMAPINFO, BITMAPINFOHEADER,
     BI_RGB, DIB_RGB_COLORS, HBITMAP,
 };
+use windows::Win32::System::Com::{CoCreateInstance, CoTaskMemFree, CLSCTX_ALL};
 use windows::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, GetClipboardData, IsClipboardFormatAvailable, OpenClipboard,
-    SetClipboardData,
+    RegisterClipboardFormatW, SetClipboardData,
 };
 use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
-use windows::Win32::System::Ole::{CF_BITMAP, CF_HDROP, CF_UNICODETEXT};
+use windows::Win32::System::Ole::{CF_BITMAP, CF_HDROP, CF_UNICODETEXT, DROPEFFECT_MOVE};
 use windows::Win32::System::SystemInformation::GetLocalTime;
 use windows::Win32::UI::Shell::{
-    DragQueryFileW, SHFileOperationW, ShellExecuteW, DROPFILES, FOF_ALLOWUNDO,
-    FOF_NOCONFIRMATION, FO_DELETE, HDROP, SHFILEOPSTRUCTW,
+    DragQueryFileW, FileOpenDialog, IFileOpenDialog, IShellItem, SHCreateItemFromParsingName,
+    SHFileOperationW, ShellExecuteW, DROPFILES, FOF_ALLOWUNDO, FOF_NOCONFIRMATION,
+    FOS_FORCEFILESYSTEM, FOS_PATHMUSTEXIST, FOS_PICKFOLDERS, FO_DELETE, HDROP, SHFILEOPSTRUCTW,
+    SIGDN_FILESYSPATH,
 };
 use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 
@@ -286,22 +289,75 @@ pub fn delete_to_recycle_bin(hwnd: HWND, path: &Path) -> bool {
     unsafe { SHFileOperationW(&mut op) == 0 && op.fAnyOperationsAborted.0 == 0 }
 }
 
+pub fn pick_folder(hwnd: HWND, initial_dir: Option<&Path>, title: Option<&str>) -> Option<PathBuf> {
+    unsafe {
+        let dialog: IFileOpenDialog =
+            CoCreateInstance(&FileOpenDialog, None, CLSCTX_ALL).ok()?;
+        let opts = dialog.GetOptions().ok()?;
+        dialog
+            .SetOptions(opts | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST)
+            .ok()?;
+        if let Some(t) = title {
+            let wide = to_wide_null(t);
+            let _ = dialog.SetTitle(PCWSTR(wide.as_ptr()));
+        }
+        if let Some(dir) = initial_dir {
+            if dir.exists() {
+                let wide = to_wide_null(&dir.to_string_lossy());
+                let initial_item: windows::core::Result<IShellItem> =
+                    SHCreateItemFromParsingName(PCWSTR(wide.as_ptr()), None);
+                if let Ok(item) = initial_item {
+                    let _ = dialog.SetFolder(&item);
+                }
+            }
+        }
+        if dialog.Show(hwnd).is_err() {
+            return None;
+        }
+        let item = dialog.GetResult().ok()?;
+        let pwstr = item.GetDisplayName(SIGDN_FILESYSPATH).ok()?;
+        let len = (0..).take_while(|&i| *pwstr.0.add(i) != 0).count();
+        let slice = std::slice::from_raw_parts(pwstr.0, len);
+        let os = OsString::from_wide(slice);
+        CoTaskMemFree(Some(pwstr.0 as *const std::ffi::c_void));
+        Some(PathBuf::from(os))
+    }
+}
+
 #[derive(Debug)]
 pub enum PasteResult {
-    Files(Vec<PathBuf>),
+    Files { paths: Vec<PathBuf>, is_move: bool },
     ImageSaved(PathBuf),
     Text(String),
     Empty,
 }
 
-pub fn paste_from_clipboard(hwnd: HWND, clips_dir: &Path) -> PasteResult {
+unsafe fn clipboard_prefers_move() -> bool {
+    let fmt_name = to_wide_null("Preferred DropEffect");
+    let fmt = RegisterClipboardFormatW(PCWSTR(fmt_name.as_ptr()));
+    if fmt == 0 || IsClipboardFormatAvailable(fmt).is_err() {
+        return false;
+    }
+    if let Ok(h) = GetClipboardData(fmt) {
+        let hmem = HGLOBAL(h.0);
+        let ptr = GlobalLock(hmem) as *const u32;
+        if !ptr.is_null() {
+            let effect = *ptr;
+            let _ = GlobalUnlock(hmem);
+            return (effect & DROPEFFECT_MOVE.0) != 0;
+        }
+    }
+    false
+}
+
+pub fn paste_from_clipboard(hwnd: HWND, save_dir: &Path) -> PasteResult {
     unsafe {
         if OpenClipboard(hwnd).is_err() {
             return PasteResult::Empty;
         }
 
         let res = (|| {
-            // 1. Files copied in Explorer or another app
+            // 1. Files copied or cut in Explorer or another app
             if IsClipboardFormatAvailable(CF_HDROP.0 as u32).is_ok() {
                 if let Ok(h) = GetClipboardData(CF_HDROP.0 as u32) {
                     let hdrop = HDROP(h.0);
@@ -319,16 +375,17 @@ pub fn paste_from_clipboard(hwnd: HWND, clips_dir: &Path) -> PasteResult {
                         }
                     }
                     if !paths.is_empty() {
-                        return PasteResult::Files(paths);
+                        let is_move = clipboard_prefers_move();
+                        return PasteResult::Files { paths, is_move };
                     }
                 }
             }
 
-            // 2. Screenshot / image bitmap -> save as PNG inside clips_dir
+            // 2. Screenshot / image bitmap -> save as PNG directly inside save_dir
             if IsClipboardFormatAvailable(CF_BITMAP.0 as u32).is_ok() {
                 if let Ok(h) = GetClipboardData(CF_BITMAP.0 as u32) {
                     let hbm = HBITMAP(h.0);
-                    if let Some(saved) = save_hbitmap_to_png(hbm, clips_dir) {
+                    if let Some(saved) = save_hbitmap_to_png(hbm, save_dir) {
                         return PasteResult::ImageSaved(saved);
                     }
                 }
@@ -444,17 +501,52 @@ unsafe fn save_hbitmap_to_png(hbm: HBITMAP, clips_dir: &Path) -> Option<PathBuf>
     Some(dest)
 }
 
-pub fn copy_into_folder(src: &Path, dest_dir: &Path) -> Result<PathBuf, String> {
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MoveOutcome {
+    Moved(PathBuf),
+    AlreadyInFolder,
+}
+
+fn normalize_path_key(p: &Path) -> String {
+    let s = p.to_string_lossy();
+    let stripped = s.strip_prefix(r"\\?\").unwrap_or(&s);
+    stripped.trim_end_matches(['\\', '/']).to_ascii_lowercase()
+}
+
+pub fn paths_equal_ci(a: &Path, b: &Path) -> bool {
+    normalize_path_key(a) == normalize_path_key(b)
+}
+
+fn is_subpath_ci(candidate: &Path, ancestor: &Path) -> bool {
+    let c = normalize_path_key(candidate);
+    let a = normalize_path_key(ancestor);
+    if c.len() <= a.len() || !c.starts_with(&a) {
+        return false;
+    }
+    matches!(c.as_bytes().get(a.len()), Some(b'\\' | b'/'))
+}
+
+fn unique_dest_path(dest_dir: &Path, src: &Path) -> Result<PathBuf, String> {
     let Some(file_name) = src.file_name() else {
         return Err("无效路径".to_string());
     };
-    if src.parent() == Some(dest_dir) {
-        return Ok(src.to_path_buf());
-    }
     let mut dest = dest_dir.join(file_name);
     if dest.exists() {
-        let stem = src.file_stem().and_then(|s| s.to_str()).unwrap_or("file");
-        let ext = src.extension().and_then(|s| s.to_str()).unwrap_or("");
+        let is_dir = src.is_dir();
+        let (stem, ext) = if is_dir {
+            (file_name.to_string_lossy().into_owned(), String::new())
+        } else {
+            (
+                src.file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("file")
+                    .to_string(),
+                src.extension()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("")
+                    .to_string(),
+            )
+        };
         for i in 1..1000 {
             let candidate = if ext.is_empty() {
                 format!("{stem} ({i})")
@@ -468,12 +560,111 @@ pub fn copy_into_folder(src: &Path, dest_dir: &Path) -> Result<PathBuf, String> 
             }
         }
     }
+    Ok(dest)
+}
+
+fn notify_shell_dir_updated(dir: &Path) {
+    #[cfg(not(test))]
+    {
+        use windows::Win32::UI::Shell::{SHChangeNotify, SHCNE_UPDATEDIR, SHCNF_PATHW};
+        let wide = to_wide_null(&dir.to_string_lossy());
+        unsafe {
+            SHChangeNotify(
+                SHCNE_UPDATEDIR,
+                SHCNF_PATHW,
+                Some(wide.as_ptr() as *const std::ffi::c_void),
+                None,
+            );
+        }
+    }
+    #[cfg(test)]
+    {
+        let _ = dir;
+    }
+}
+
+pub fn move_into_folder(src: &Path, dest_dir: &Path) -> Result<MoveOutcome, String> {
+    if !src.exists() {
+        return Err("源文件不存在".to_string());
+    }
+    std::fs::create_dir_all(dest_dir).map_err(|e| format!("无法访问目标文件夹: {e}"))?;
+
+    let src_canon = std::fs::canonicalize(src).unwrap_or_else(|_| src.to_path_buf());
+    let dest_canon = std::fs::canonicalize(dest_dir).unwrap_or_else(|_| dest_dir.to_path_buf());
+
+    if src_canon
+        .parent()
+        .map(|p| paths_equal_ci(p, &dest_canon))
+        .unwrap_or(false)
+    {
+        return Ok(MoveOutcome::AlreadyInFolder);
+    }
+
+    if src.is_dir()
+        && (paths_equal_ci(&src_canon, &dest_canon) || is_subpath_ci(&dest_canon, &src_canon))
+    {
+        return Err("不能将文件夹移动到自身或子目录中".to_string());
+    }
+
+    let dest = unique_dest_path(dest_dir, src)?;
+    let src_parent = src.parent().map(|p| p.to_path_buf());
+
+    if std::fs::rename(src, &dest).is_err() {
+        // Cross-volume fallback (e.g. C:\Desktop -> D:\GlassDock_Box)
+        if src.is_dir() {
+            if let Err(e) = copy_dir_recursive(src, &dest) {
+                let _ = std::fs::remove_dir_all(&dest);
+                return Err(format!("移动文件夹失败: {e}"));
+            }
+            std::fs::remove_dir_all(src)
+                .map_err(|e| format!("文件夹已复制，但原文件夹可能被占用无法删除: {e}"))?;
+        } else {
+            if let Err(e) = std::fs::copy(src, &dest) {
+                let _ = std::fs::remove_file(&dest);
+                return Err(format!("移动文件失败: {e}"));
+            }
+            if let Err(e) = std::fs::remove_file(src) {
+                let _ = std::fs::remove_file(&dest);
+                return Err(format!("源文件被占用，无法移动: {e}"));
+            }
+        }
+    }
+
+    if let Some(parent) = src_parent {
+        notify_shell_dir_updated(&parent);
+    }
+    notify_shell_dir_updated(dest_dir);
+
+    Ok(MoveOutcome::Moved(dest))
+}
+
+pub fn copy_into_folder(src: &Path, dest_dir: &Path) -> Result<PathBuf, String> {
+    if !src.exists() {
+        return Err("源文件不存在".to_string());
+    }
+    std::fs::create_dir_all(dest_dir).map_err(|e| e.to_string())?;
+    let src_canon = std::fs::canonicalize(src).unwrap_or_else(|_| src.to_path_buf());
+    let dest_canon = std::fs::canonicalize(dest_dir).unwrap_or_else(|_| dest_dir.to_path_buf());
+    if src_canon
+        .parent()
+        .map(|p| paths_equal_ci(p, &dest_canon))
+        .unwrap_or(false)
+    {
+        return Ok(src.to_path_buf());
+    }
+    if src.is_dir()
+        && (paths_equal_ci(&src_canon, &dest_canon) || is_subpath_ci(&dest_canon, &src_canon))
+    {
+        return Err("不能将文件夹复制到自身或子目录中".to_string());
+    }
+    let dest = unique_dest_path(dest_dir, src)?;
 
     if src.is_dir() {
         copy_dir_recursive(src, &dest)?;
     } else {
         std::fs::copy(src, &dest).map_err(|e| e.to_string())?;
     }
+    notify_shell_dir_updated(dest_dir);
     Ok(dest)
 }
 
@@ -526,5 +717,76 @@ mod tests {
         let matched = filter_items(&items, "report");
         assert_eq!(matched.len(), 1);
         assert_eq!(matched[0].name, "Report_2026.pdf");
+    }
+
+    #[test]
+    fn move_file_removes_source_and_handles_collision() {
+        let base = std::env::temp_dir().join(format!(
+            "glassdock_test_move_{}",
+            std::process::id()
+        ));
+        let src_dir = base.join("src");
+        let dst_dir = base.join("dst");
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&src_dir).unwrap();
+        std::fs::create_dir_all(&dst_dir).unwrap();
+
+        let src_file = src_dir.join("note.txt");
+        std::fs::write(&src_file, b"hello").unwrap();
+
+        let res = move_into_folder(&src_file, &dst_dir).unwrap();
+        assert_eq!(res, MoveOutcome::Moved(dst_dir.join("note.txt")));
+        assert!(!src_file.exists());
+        assert_eq!(std::fs::read(dst_dir.join("note.txt")).unwrap(), b"hello");
+
+        // Second file with same name should auto-suffix without overwriting
+        let src_file2 = src_dir.join("note.txt");
+        std::fs::write(&src_file2, b"world").unwrap();
+        let res2 = move_into_folder(&src_file2, &dst_dir).unwrap();
+        assert_eq!(res2, MoveOutcome::Moved(dst_dir.join("note (1).txt")));
+        assert!(!src_file2.exists());
+        assert_eq!(std::fs::read(dst_dir.join("note.txt")).unwrap(), b"hello");
+        assert_eq!(
+            std::fs::read(dst_dir.join("note (1).txt")).unwrap(),
+            b"world"
+        );
+
+        // Moving a file already in dst_dir is a no-op
+        let noop = move_into_folder(&dst_dir.join("note.txt"), &dst_dir).unwrap();
+        assert_eq!(noop, MoveOutcome::AlreadyInFolder);
+        assert!(dst_dir.join("note.txt").exists());
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn move_dir_moves_subtree_and_blocks_self_nesting() {
+        let base = std::env::temp_dir().join(format!(
+            "glassdock_test_movedir_{}",
+            std::process::id()
+        ));
+        let src_root = base.join("folder_a");
+        let nested = src_root.join("child");
+        let dst_root = base.join("drawer");
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&nested).unwrap();
+        std::fs::create_dir_all(&dst_root).unwrap();
+        std::fs::write(nested.join("a.txt"), b"123").unwrap();
+
+        // Moving into itself or its own descendant must be rejected
+        assert!(move_into_folder(&src_root, &src_root).is_err());
+        assert!(move_into_folder(&src_root, &nested).is_err());
+        assert!(nested.join("a.txt").exists());
+
+        // Moving into drawer moves entire subtree and removes original
+        let res = move_into_folder(&src_root, &dst_root).unwrap();
+        assert_eq!(res, MoveOutcome::Moved(dst_root.join("folder_a")));
+        assert!(!src_root.exists());
+        assert_eq!(
+            std::fs::read(dst_root.join("folder_a").join("child").join("a.txt")).unwrap(),
+            b"123"
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

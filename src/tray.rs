@@ -22,7 +22,7 @@ pub const MENU_TOGGLE: usize = 2001;
 pub const MENU_SETTINGS: usize = 2002;
 pub const MENU_AUTOSTART: usize = 2003;
 pub const MENU_EXIT: usize = 2004;
-pub const MENU_OPEN_CLIPS: usize = 2005;
+pub const MENU_OPEN_FOLDER: usize = 2005;
 
 const TRAY_PNG: &[u8] = include_bytes!("../assets/tray.png");
 
@@ -56,7 +56,7 @@ impl TrayIcon {
             };
             let ver_txt = to_wide_null(concat!("GlassDock v", env!("CARGO_PKG_VERSION")));
             let toggle_txt = to_wide_null("显示 / 隐藏文件盒");
-            let clips_txt = to_wide_null("打开截图保存目录");
+            let folder_txt = to_wide_null("打开关联文件夹");
             let settings_txt = to_wide_null("偏好设置");
             let autostart_txt = to_wide_null("开机自启动");
             let exit_txt = to_wide_null("退出");
@@ -64,7 +64,7 @@ impl TrayIcon {
             let _ = AppendMenuW(hmenu, MF_STRING | MF_GRAYED, 0, PCWSTR(ver_txt.as_ptr()));
             let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, PCWSTR::null());
             let _ = AppendMenuW(hmenu, MF_STRING, MENU_TOGGLE, PCWSTR(toggle_txt.as_ptr()));
-            let _ = AppendMenuW(hmenu, MF_STRING, MENU_OPEN_CLIPS, PCWSTR(clips_txt.as_ptr()));
+            let _ = AppendMenuW(hmenu, MF_STRING, MENU_OPEN_FOLDER, PCWSTR(folder_txt.as_ptr()));
             let _ = AppendMenuW(hmenu, MF_STRING, MENU_SETTINGS, PCWSTR(settings_txt.as_ptr()));
             let autostart_flags = if is_autostart_enabled() {
                 MF_STRING | MF_CHECKED

@@ -6,17 +6,18 @@ use crate::config::{
 use crate::dragdrop::{extract_dropped_files, start_file_drag_out};
 use crate::files::{
     copy_file_to_clipboard, copy_into_folder, copy_text_to_clipboard, delete_to_recycle_bin,
-    filter_items, load_tab_items, open_item, paste_from_clipboard, rename_item,
-    reveal_in_explorer, FileItem, PasteResult,
+    filter_items, load_tab_items, move_into_folder, open_item, paste_from_clipboard,
+    paths_equal_ci, pick_folder, rename_item, reveal_in_explorer, FileItem, MoveOutcome,
+    PasteResult,
 };
 use crate::hotkey::{HotkeyManager, HOTKEY_ID, WM_APP_TOGGLE_PANEL};
 use crate::icons::IconCache;
 use crate::renderer::{GlassRenderer, HitAction, SliderKind, UiFrameState, UiRect, SHADOW_MARGIN};
 use crate::tray::{
-    TrayIcon, MENU_AUTOSTART, MENU_EXIT, MENU_OPEN_CLIPS, MENU_SETTINGS, MENU_TOGGLE, WM_APP_TRAY,
+    TrayIcon, MENU_AUTOSTART, MENU_EXIT, MENU_OPEN_FOLDER, MENU_SETTINGS, MENU_TOGGLE, WM_APP_TRAY,
 };
 use std::path::PathBuf;
-use std::time::Instant;
+use std::time::{Instant, SystemTime};
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{
@@ -63,6 +64,7 @@ const CTX_DELETE: u32 = 3006;
 const CTX_DEL_TAB: u32 = 3103;
 const CTX_OPEN_TAB_FOLDER: u32 = 3104;
 const CTX_RENAME_TAB: u32 = 3105;
+const CTX_CHANGE_TAB_FOLDER: u32 = 3106;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum DrawerVis {
@@ -103,6 +105,7 @@ pub struct AppState {
 
     items: Vec<FileItem>,
     subpath_stack: Vec<PathBuf>,
+    last_dir_mtime: Option<SystemTime>,
     search_query: String,
     search_focused: bool,
     scroll_offset: f32,
@@ -234,6 +237,7 @@ pub fn run_app() -> windows::core::Result<()> {
             },
             items: Vec::new(),
             subpath_stack: Vec::new(),
+            last_dir_mtime: None,
             search_query: String::new(),
             search_focused: false,
             scroll_offset: 0.0,
@@ -264,6 +268,7 @@ pub fn run_app() -> windows::core::Result<()> {
             msg_taskbar_created,
         });
 
+        state.ensure_default_folder_exists();
         state.reload_items();
 
         let state_ptr = Box::into_raw(state);
@@ -360,16 +365,72 @@ impl AppState {
         self.apply_geometry(work, dpi_scale);
     }
 
+    fn active_folder_path(&self) -> Option<PathBuf> {
+        if let Some(sub) = self.subpath_stack.last() {
+            return Some(sub.clone());
+        }
+        match self
+            .config
+            .tabs
+            .get(self.config.active_tab_index)
+            .map(|t| &t.kind)
+        {
+            Some(TabKind::RealFolder { path }) => Some(PathBuf::from(path)),
+            _ => None,
+        }
+    }
+
+    fn current_dir_mtime(&self) -> Option<SystemTime> {
+        let dir = self.active_folder_path()?;
+        std::fs::metadata(dir).ok()?.modified().ok()
+    }
+
+    fn ensure_default_folder_exists(&self) {
+        let default_dir = AppConfig::default_drawer_dir();
+        if let Some(active_dir) = self.active_folder_path() {
+            if paths_equal_ci(&active_dir, &default_dir) && !active_dir.exists() {
+                let _ = std::fs::create_dir_all(&active_dir);
+            }
+        }
+    }
+
+    fn open_active_folder(&self) {
+        let dir = self
+            .active_folder_path()
+            .unwrap_or_else(AppConfig::default_drawer_dir);
+        let _ = std::fs::create_dir_all(&dir);
+        open_item(self.hwnd, &dir);
+    }
+
     fn reload_items(&mut self) {
+        self.ensure_default_folder_exists();
         if let Some(tab) = self.config.tabs.get(self.config.active_tab_index) {
             let sub = self.subpath_stack.last().map(|p| p.as_path());
             self.items = load_tab_items(tab, sub);
         } else {
             self.items.clear();
         }
+        self.last_dir_mtime = self.current_dir_mtime();
         self.selected_index = None;
         self.hovered_index = None;
         self.scroll_offset = 0.0;
+    }
+
+    fn reload_items_preserve_scroll(&mut self) {
+        if let Some(tab) = self.config.tabs.get(self.config.active_tab_index) {
+            let sub = self.subpath_stack.last().map(|p| p.as_path());
+            self.items = load_tab_items(tab, sub);
+        } else {
+            self.items.clear();
+        }
+        self.last_dir_mtime = self.current_dir_mtime();
+        let filtered_len = filter_items(&self.items, &self.search_query).len();
+        if self.selected_index.is_some_and(|i| i >= filtered_len) {
+            self.selected_index = None;
+        }
+        if self.hovered_index.is_some_and(|i| i >= filtered_len) {
+            self.hovered_index = None;
+        }
     }
 
     fn ensure_renderer(&mut self) {
@@ -771,10 +832,12 @@ impl AppState {
                             self.is_dragging = true;
                             start_file_drag_out(self.hwnd, &path);
                             self.is_dragging = false;
+                            self.reload_items_preserve_scroll();
                             if !self.config.pinned && !self.is_foreground() {
                                 self.hide_drawer();
                                 return;
                             }
+                            self.render_now(0.0);
                         }
                     }
                 }
@@ -906,7 +969,7 @@ impl AppState {
                 }
             }
             HitAction::AddTabMenu => {
-                self.add_virtual_tab();
+                self.add_folder_tab();
             }
             HitAction::FocusSearch => {
                 self.search_focused = true;
@@ -928,21 +991,11 @@ impl AppState {
                 self.selected_index = None;
                 self.renaming_index = None;
             }
-            HitAction::OpenClipsDir => {
-                let dir = AppConfig::clips_dir();
-                let _ = std::fs::create_dir_all(&dir);
-                open_item(self.hwnd, &dir);
+            HitAction::OpenCurrentFolder => {
+                self.open_active_folder();
             }
-            HitAction::ClearCurrentTab => {
-                let tab_idx = self.config.active_tab_index;
-                if let Some(tab) = self.config.tabs.get_mut(tab_idx) {
-                    if let TabKind::Virtual { items } = &mut tab.kind {
-                        items.clear();
-                        let _ = self.config.save();
-                        self.reload_items();
-                        self.set_toast("已清空当前分组");
-                    }
-                }
+            HitAction::ChangeCurrentFolder => {
+                self.change_tab_folder(self.config.active_tab_index);
             }
             HitAction::PresetHotkeyDoubleCtrl => {
                 let hk = HotkeyConfig {
@@ -978,8 +1031,8 @@ impl AppState {
             HitAction::ToggleAutostart => {
                 self.toggle_autostart();
             }
-            HitAction::AddVirtualTab => {
-                self.add_virtual_tab();
+            HitAction::AddFolderTab => {
+                self.add_folder_tab();
             }
             HitAction::ResetGlassDefaults => {
                 self.config.glass.reset_visual_defaults();
@@ -1214,55 +1267,122 @@ impl AppState {
         }
     }
 
-    fn add_virtual_tab(&mut self) {
-        let idx = self
-            .config
-            .tabs
-            .iter()
-            .filter(|t| matches!(t.kind, TabKind::Virtual { .. }))
-            .count()
-            + 1;
+    fn change_tab_folder(&mut self, tab_idx: usize) {
+        let initial_dir = match self.config.tabs.get(tab_idx).map(|t| &t.kind) {
+            Some(TabKind::RealFolder { path }) => Some(PathBuf::from(path)),
+            _ => None,
+        };
+        self.in_modal_dialog = true;
+        let picked = pick_folder(
+            self.hwnd,
+            initial_dir.as_deref(),
+            Some("选择要关联的文件夹"),
+        );
+        self.in_modal_dialog = false;
+        unsafe {
+            let _ = SetForegroundWindow(self.hwnd);
+        }
+        let Some(dir) = picked else {
+            return;
+        };
+        if let Some(tab) = self.config.tabs.get_mut(tab_idx) {
+            tab.kind = TabKind::RealFolder {
+                path: dir.to_string_lossy().into_owned(),
+            };
+            if tab_idx == self.config.active_tab_index {
+                self.subpath_stack.clear();
+                self.search_query.clear();
+                self.renaming_index = None;
+            }
+            let _ = self.config.save();
+            self.reload_items();
+            let label = dir
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| dir.to_string_lossy().into_owned());
+            self.set_toast(format!("已关联文件夹: {label}"));
+        }
+    }
+
+    fn add_folder_tab(&mut self) {
+        let initial_dir = self.active_folder_path();
+        self.in_modal_dialog = true;
+        let picked = pick_folder(
+            self.hwnd,
+            initial_dir.as_deref(),
+            Some("选择要新增关联的文件夹"),
+        );
+        self.in_modal_dialog = false;
+        unsafe {
+            let _ = SetForegroundWindow(self.hwnd);
+        }
+        let Some(dir) = picked else {
+            return;
+        };
+        if let Some(existing_idx) = self.config.tabs.iter().position(|t| match &t.kind {
+            TabKind::RealFolder { path } => paths_equal_ci(std::path::Path::new(path), &dir),
+            _ => false,
+        }) {
+            self.config.active_tab_index = existing_idx;
+            self.subpath_stack.clear();
+            self.search_query.clear();
+            self.settings_open = false;
+            let _ = self.config.save();
+            self.reload_items();
+            self.set_toast("该文件夹已关联，已为你切换");
+            return;
+        }
+        let idx = self.config.tabs.len() + 1;
+        let name = dir
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| dir.to_string_lossy().into_owned());
         self.config.tabs.push(TabConfig {
-            id: format!("virtual_{idx}"),
-            name: format!("分组 {idx}"),
-            kind: TabKind::Virtual { items: Vec::new() },
+            id: format!("folder_{idx}"),
+            name: name.clone(),
+            kind: TabKind::RealFolder {
+                path: dir.to_string_lossy().into_owned(),
+            },
         });
         self.config.active_tab_index = self.config.tabs.len() - 1;
         self.subpath_stack.clear();
+        self.search_query.clear();
         self.settings_open = false;
         let _ = self.config.save();
         self.reload_items();
-        self.set_toast("已新建空白分组");
+        self.set_toast(format!("已关联文件夹: {name}"));
     }
 
     fn handle_paste_clipboard(&mut self) {
-        let res = paste_from_clipboard(self.hwnd, &AppConfig::clips_dir());
+        let save_dir = self
+            .active_folder_path()
+            .unwrap_or_else(AppConfig::clips_dir);
+        let res = paste_from_clipboard(self.hwnd, &save_dir);
         let tab_idx = self.config.active_tab_index;
         let subpath = self.subpath_stack.last().cloned();
 
         match res {
             PasteResult::ImageSaved(path) => {
                 if let Some(tab) = self.config.tabs.get_mut(tab_idx) {
-                    match &mut tab.kind {
-                        TabKind::Virtual { items } => {
-                            let s = path.to_string_lossy().to_string();
-                            if !items.iter().any(|e| e.eq_ignore_ascii_case(&s)) {
-                                items.push(s);
-                            }
-                            let _ = self.config.save();
+                    if let TabKind::Virtual { items } = &mut tab.kind {
+                        let s = path.to_string_lossy().to_string();
+                        if !items.iter().any(|e| e.eq_ignore_ascii_case(&s)) {
+                            items.push(s);
                         }
-                        TabKind::RealFolder { path: dir_path } => {
-                            let dest = subpath.unwrap_or_else(|| PathBuf::from(dir_path.as_str()));
-                            let _ = copy_into_folder(&path, &dest);
-                        }
+                        let _ = self.config.save();
                     }
                 }
                 self.reload_items();
-                self.set_toast("已粘贴截图到盒子");
+                self.set_toast("已保存截图到当前文件夹");
                 self.render_now(0.0);
             }
-            PasteResult::Files(paths) => {
-                let mut added = 0usize;
+            PasteResult::Files { paths, is_move } => {
+                let mut done = 0usize;
+                let mut skipped_same = 0usize;
+                let mut failed = 0usize;
+                let mut last_err: Option<String> = None;
+                let mut is_real = false;
                 if let Some(tab) = self.config.tabs.get_mut(tab_idx) {
                     match &mut tab.kind {
                         TabKind::Virtual { items } => {
@@ -1270,23 +1390,55 @@ impl AppState {
                                 let s = p.to_string_lossy().to_string();
                                 if !items.iter().any(|e| e.eq_ignore_ascii_case(&s)) {
                                     items.push(s);
-                                    added += 1;
+                                    done += 1;
                                 }
                             }
                             let _ = self.config.save();
                         }
                         TabKind::RealFolder { path: dir_path } => {
+                            is_real = true;
                             let dest = subpath.unwrap_or_else(|| PathBuf::from(dir_path.as_str()));
                             for src in paths {
-                                if copy_into_folder(&src, &dest).is_ok() {
-                                    added += 1;
+                                if is_move {
+                                    match move_into_folder(&src, &dest) {
+                                        Ok(MoveOutcome::Moved(_)) => done += 1,
+                                        Ok(MoveOutcome::AlreadyInFolder) => skipped_same += 1,
+                                        Err(e) => {
+                                            failed += 1;
+                                            last_err = Some(e);
+                                        }
+                                    }
+                                } else {
+                                    match copy_into_folder(&src, &dest) {
+                                        Ok(_) => done += 1,
+                                        Err(e) => {
+                                            failed += 1;
+                                            last_err = Some(e);
+                                        }
+                                    }
                                 }
                             }
                         }
                     }
                 }
                 self.reload_items();
-                self.set_toast(format!("已粘贴 {added} 项到盒子"));
+                if is_real && is_move {
+                    if done > 0 && failed == 0 {
+                        self.set_toast(format!("已移入 {done} 项"));
+                    } else if done > 0 {
+                        self.set_toast(format!("已移入 {done} 项，{failed} 项失败"));
+                    } else if skipped_same > 0 && failed == 0 {
+                        self.set_toast("文件已在此文件夹中");
+                    } else if let Some(err) = last_err {
+                        self.set_toast(err);
+                    }
+                } else if done > 0 && failed == 0 {
+                    self.set_toast(format!("已粘贴 {done} 项到当前文件夹"));
+                } else if done > 0 {
+                    self.set_toast(format!("已粘贴 {done} 项，{failed} 项失败"));
+                } else if let Some(err) = last_err {
+                    self.set_toast(err);
+                }
                 self.render_now(0.0);
             }
             PasteResult::Text(text) => {
@@ -1316,6 +1468,12 @@ impl AppState {
             let Ok(hmenu) = CreatePopupMenu() else {
                 return;
             };
+            let _ = AppendMenuW(
+                hmenu,
+                MF_STRING,
+                CTX_CHANGE_TAB_FOLDER as usize,
+                PCWSTR(to_wide_null("更改关联文件夹...").as_ptr()),
+            );
             if is_real {
                 let _ = AppendMenuW(
                     hmenu,
@@ -1354,13 +1512,19 @@ impl AppState {
             let _ = DestroyMenu(hmenu);
 
             match cmd.0 as u32 {
+                CTX_CHANGE_TAB_FOLDER => {
+                    self.change_tab_folder(tab_idx);
+                    self.render_now(0.0);
+                }
                 CTX_OPEN_TAB_FOLDER => {
                     if let Some(TabConfig {
                         kind: TabKind::RealFolder { path },
                         ..
                     }) = self.config.tabs.get(tab_idx)
                     {
-                        open_item(self.hwnd, std::path::Path::new(path));
+                        let p = std::path::Path::new(path);
+                        let _ = std::fs::create_dir_all(p);
+                        open_item(self.hwnd, p);
                     }
                 }
                 CTX_RENAME_TAB => {
@@ -1380,6 +1544,7 @@ impl AppState {
                         self.subpath_stack.clear();
                         let _ = self.config.save();
                         self.reload_items();
+                        self.set_toast("已取消关联该分组");
                         self.render_now(0.0);
                     }
                 }
@@ -1421,13 +1586,29 @@ impl AppState {
                 }
                 TabKind::RealFolder { path } => {
                     let dest = subpath.unwrap_or_else(|| PathBuf::from(path.as_str()));
-                    let mut copied = 0usize;
+                    let mut moved = 0usize;
+                    let mut skipped_same = 0usize;
+                    let mut failed = 0usize;
+                    let mut last_err: Option<String> = None;
                     for src in dropped {
-                        if copy_into_folder(&src, &dest).is_ok() {
-                            copied += 1;
+                        match move_into_folder(&src, &dest) {
+                            Ok(MoveOutcome::Moved(_)) => moved += 1,
+                            Ok(MoveOutcome::AlreadyInFolder) => skipped_same += 1,
+                            Err(e) => {
+                                failed += 1;
+                                last_err = Some(e);
+                            }
                         }
                     }
-                    self.set_toast(format!("已复制 {copied} 项到当前目录"));
+                    if moved > 0 && failed == 0 {
+                        self.set_toast(format!("已移入 {moved} 项"));
+                    } else if moved > 0 {
+                        self.set_toast(format!("已移入 {moved} 项，{failed} 项失败"));
+                    } else if skipped_same > 0 && failed == 0 {
+                        self.set_toast("文件已在此文件夹中");
+                    } else if let Some(err) = last_err {
+                        self.set_toast(err);
+                    }
                 }
             }
         }
@@ -1711,11 +1892,7 @@ unsafe extern "system" fn wnd_proc(
             let cmd = wparam.0 & 0xFFFF;
             match cmd {
                 MENU_TOGGLE => state.toggle_drawer(),
-                MENU_OPEN_CLIPS => {
-                    let dir = AppConfig::clips_dir();
-                    let _ = std::fs::create_dir_all(&dir);
-                    open_item(hwnd, &dir);
-                }
+                MENU_OPEN_FOLDER => state.open_active_folder(),
                 MENU_SETTINGS => state.show_drawer(true),
                 MENU_AUTOSTART => {
                     state.toggle_autostart();
@@ -1790,6 +1967,12 @@ unsafe extern "system" fn wnd_proc(
                         && state.active_resize.is_none()
                         && state.active_slider.is_none()
                     {
+                        if state.renaming_index.is_none()
+                            && state.renaming_tab.is_none()
+                            && state.current_dir_mtime() != state.last_dir_mtime
+                        {
+                            state.reload_items_preserve_scroll();
+                        }
                         state.capture_backdrop();
                         state.render_now(0.0);
                     }

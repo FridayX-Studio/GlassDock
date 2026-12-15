@@ -111,8 +111,8 @@ pub enum HitAction {
     ClearSearch,
     FileItem(usize),
     FileAreaBackground,
-    OpenClipsDir,
-    ClearCurrentTab,
+    OpenCurrentFolder,
+    ChangeCurrentFolder,
     // Settings actions
     PresetHotkeyDoubleCtrl,
     RecordCustomHotkey,
@@ -122,7 +122,7 @@ pub enum HitAction {
     SliderAberration(UiRect),
     SliderRadius(UiRect),
     ToggleAutostart,
-    AddVirtualTab,
+    AddFolderTab,
     ResetGlassDefaults,
 }
 
@@ -1046,7 +1046,7 @@ impl GlassRenderer {
                     "盒子还是空的\n拖入文件或文件夹，或按 Ctrl+V 粘贴截图"
                 }
                 _ if !state.search_query.is_empty() => "没有匹配的文件",
-                _ => "此文件夹为空\n也可拖入文件复制到这里",
+                _ => "此文件夹为空\n拖入文件将移动到这里，或按 Ctrl+V 粘贴截图",
             };
             let msg_rect = UiRect {
                 x: content_rect.x + 16.0,
@@ -1314,53 +1314,51 @@ impl GlassRenderer {
             &brush_muted,
         );
 
-        let clips_btn = UiRect {
-            x: inner_x + inner_w - 66.0,
+        let open_btn = UiRect {
+            x: inner_x + inner_w - 64.0,
             y: footer_y + 1.0,
-            w: 66.0,
+            w: 64.0,
             h: 24.0,
         };
         fill_round(
             ctx,
-            clips_btn,
+            open_btn,
             10.0,
-            if clips_btn.contains(state.mouse_dip.0, state.mouse_dip.1) {
+            if open_btn.contains(state.mouse_dip.0, state.mouse_dip.1) {
                 &brush_pill_hover
             } else {
                 &brush_pill
             },
             Some((&brush_border, 0.8)),
         );
-        draw_text_centered(ctx, &self.font_small, "截图目录", clips_btn, &brush_muted);
+        draw_text_centered(ctx, &self.font_small, "打开目录", open_btn, &brush_muted);
         self.hit_boxes.push(HitBox {
-            rect: clips_btn,
-            action: HitAction::OpenClipsDir,
+            rect: open_btn,
+            action: HitAction::OpenCurrentFolder,
         });
 
-        if !state.items.is_empty() {
-            let clear_btn = UiRect {
-                x: clips_btn.x - 52.0,
-                y: footer_y + 1.0,
-                w: 46.0,
-                h: 24.0,
-            };
-            fill_round(
-                ctx,
-                clear_btn,
-                10.0,
-                if clear_btn.contains(state.mouse_dip.0, state.mouse_dip.1) {
-                    &brush_pill_hover
-                } else {
-                    &brush_pill
-                },
-                Some((&brush_border, 0.8)),
-            );
-            draw_text_centered(ctx, &self.font_small, "清空", clear_btn, &brush_muted);
-            self.hit_boxes.push(HitBox {
-                rect: clear_btn,
-                action: HitAction::ClearCurrentTab,
-            });
-        }
+        let change_btn = UiRect {
+            x: open_btn.x - 70.0,
+            y: footer_y + 1.0,
+            w: 64.0,
+            h: 24.0,
+        };
+        fill_round(
+            ctx,
+            change_btn,
+            10.0,
+            if change_btn.contains(state.mouse_dip.0, state.mouse_dip.1) {
+                &brush_pill_hover
+            } else {
+                &brush_pill
+            },
+            Some((&brush_border, 0.8)),
+        );
+        draw_text_centered(ctx, &self.font_small, "更改目录", change_btn, &brush_muted);
+        self.hit_boxes.push(HitBox {
+            rect: change_btn,
+            action: HitAction::ChangeCurrentFolder,
+        });
 
         // Subtle status toast above footer if present
         if let Some(toast) = state.status_toast {
@@ -1730,7 +1728,70 @@ impl GlassRenderer {
         );
         y += 42.0;
 
-        let btn_virt = UiRect {
+        // Linked folder for current tab
+        draw_text_single(
+            ctx,
+            &self.font_small,
+            "当前抽屉关联文件夹（拖入即移动至此）",
+            UiRect { x, y, w, h: 20.0 },
+            brush_muted,
+        );
+        y += 22.0;
+
+        let cur_folder = match state
+            .config
+            .tabs
+            .get(state.config.active_tab_index)
+            .map(|t| &t.kind)
+        {
+            Some(TabKind::RealFolder { path }) => path.as_str(),
+            _ => "未关联",
+        };
+        let folder_row = UiRect { x, y, w, h: 34.0 };
+        fill_round(
+            ctx,
+            folder_row,
+            10.0,
+            if folder_row.contains(state.mouse_dip.0, state.mouse_dip.1) {
+                brush_pill_hover
+            } else {
+                brush_pill
+            },
+            Some((brush_border, 1.0)),
+        );
+        draw_text_single(
+            ctx,
+            &self.font_small,
+            cur_folder,
+            UiRect {
+                x: x + 12.0,
+                y,
+                w: (w - 64.0).max(40.0),
+                h: 34.0,
+            },
+            brush_text,
+        );
+        draw_text_right(
+            ctx,
+            &self.font_small,
+            "更改",
+            UiRect {
+                x: x + w - 48.0,
+                y,
+                w: 36.0,
+                h: 34.0,
+            },
+            brush_accent,
+        );
+        push_clipped_hit(
+            &mut self.hit_boxes,
+            clip_rect,
+            folder_row,
+            HitAction::ChangeCurrentFolder,
+        );
+        y += 42.0;
+
+        let btn_folder = UiRect {
             x,
             y,
             w,
@@ -1738,21 +1799,21 @@ impl GlassRenderer {
         };
         fill_round(
             ctx,
-            btn_virt,
+            btn_folder,
             10.0,
-            if btn_virt.contains(state.mouse_dip.0, state.mouse_dip.1) {
+            if btn_folder.contains(state.mouse_dip.0, state.mouse_dip.1) {
                 brush_pill_hover
             } else {
                 brush_pill
             },
             Some((brush_border, 1.0)),
         );
-        draw_text_centered(ctx, &self.font_small, "+ 新建空白分组", btn_virt, brush_text);
+        draw_text_centered(ctx, &self.font_small, "+ 链接新文件夹分组", btn_folder, brush_text);
         push_clipped_hit(
             &mut self.hit_boxes,
             clip_rect,
-            btn_virt,
-            HitAction::AddVirtualTab,
+            btn_folder,
+            HitAction::AddFolderTab,
         );
         y += 40.0;
 
